@@ -1,0 +1,18 @@
+[Unit]
+Description=Loam MCP gateway (Rust/tokio, native Director reads over loamd IPC)
+After=network-online.target fpl-mcp-backend.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=/home/ajmwagar
+EnvironmentFile=/home/ajmwagar/.config/mycelium/mcp-backend.env
+EnvironmentFile=/home/ajmwagar/.config/mycelium/loam-gateway.env
+ExecStart=/home/ajmwagar/work/mcp-gateway-loam-1214/gateway/target/release/loam-mcp-gateway
+Restart=always
+RestartSec=1
+NoNewPrivileges=true
+OOMScoreAdjust=-700
+
+[Install]
+WantedBy=default.target

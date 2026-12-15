@@ -1,0 +1,35 @@
+schema = 1
+
+# Theseus harness as a persistent Loam source image.
+#
+# loamd owns the process and the image lifetime. The runtime is the existing
+# canonical Soil interpreter, started once and preloaded with the harness; this
+# manifest only declares the capabilities the live session may reach.
+[spore]
+id = "dev.ajmwagar.theseus.gateway"
+name = "theseus-gateway"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+summary = "Persistent Theseus Director harness image for the Loam MCP gateway"
+
+[engine]
+soil = ">=0.1"
+target = "wasm32-wasip2"
+
+[launch]
+default = "image"
+
+[[surfaces]]
+name = "image"
+kind = "web"
+
+[grants]
+"soil:records" = "director lanes, sprint state, agents and durable task records"
+"soil:vfs" = "read the authorized Theseus workspace"
+"soil:vfs-mut" = "write canonical director and thread state"
+"soil:inference" = "the director loop asks the host for a completion"
+"soil:unibus" = "publish best-effort director lifecycle events"
+
+[denied]
+"wasi:filesystem" = ["paths are host authority; records and VFS are the durable interfaces"]
+host = ["process", "secrets", "environment"]

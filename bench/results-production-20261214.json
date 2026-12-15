@@ -1,0 +1,82 @@
+[
+  {
+    "label": "directors_list",
+    "n": 12,
+    "errors": 0,
+    "p50_ms": 5847.3,
+    "p95_ms": 5905.5,
+    "max_ms": 5966.6,
+    "mean_ms": 5859.7,
+    "endpoint": "mjs"
+  },
+  {
+    "label": "directors_get",
+    "n": 6,
+    "errors": 0,
+    "p50_ms": 2441.7,
+    "p95_ms": 2574.6,
+    "max_ms": 2574.6,
+    "mean_ms": 2446.7,
+    "endpoint": "mjs"
+  },
+  {
+    "label": "directors_inspect",
+    "n": 3,
+    "errors": 0,
+    "p50_ms": 2563.3,
+    "p95_ms": 2566.0,
+    "max_ms": 2566.0,
+    "mean_ms": 2544.3,
+    "endpoint": "mjs"
+  },
+  {
+    "label": "directors_list x8 concurrent",
+    "n": 24,
+    "errors": 0,
+    "p50_ms": 6000.9,
+    "p95_ms": 11803.3,
+    "max_ms": 11885.6,
+    "mean_ms": 7619.1,
+    "endpoint": "mjs"
+  },
+  {
+    "label": "directors_list",
+    "n": 12,
+    "errors": 0,
+    "p50_ms": 0.7,
+    "p95_ms": 0.8,
+    "max_ms": 336.7,
+    "mean_ms": 28.7,
+    "endpoint": "gateway"
+  },
+  {
+    "label": "directors_get",
+    "n": 6,
+    "errors": 0,
+    "p50_ms": 0.7,
+    "p95_ms": 143.7,
+    "max_ms": 143.7,
+    "mean_ms": 24.5,
+    "endpoint": "gateway"
+  },
+  {
+    "label": "directors_inspect",
+    "n": 3,
+    "errors": 0,
+    "p50_ms": 0.7,
+    "p95_ms": 119.8,
+    "max_ms": 119.8,
+    "mean_ms": 40.3,
+    "endpoint": "gateway"
+  },
+  {
+    "label": "directors_list x8 concurrent",
+    "n": 24,
+    "errors": 0,
+    "p50_ms": 2.3,
+    "p95_ms": 3.8,
+    "max_ms": 3.8,
+    "mean_ms": 2.6,
+    "endpoint": "gateway"
+  }
+]

@@ -1,0 +1,23 @@
+[Unit]
+Description=Loam supervisor hosting the persistent Theseus Director image
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=/home/ajmwagar
+Environment=LOAM_IMAGE_WORKSPACE=/home/ajmwagar/.local/share/theseus/vfs
+Environment=LOAM_IMAGE_RECORDS=/home/ajmwagar/.local/share/theseus/records
+Environment=LOAM_IMAGE_BOOK=soil
+Environment=THESEUS_ROOT=/home/ajmwagar/src/theseus-repl
+Environment=THESEUS_IMAGE_SOIL_LANG=/home/ajmwagar/.local/share/soil/bin/soil-lang
+Environment=THESEUS_IMAGE_INFERENCE_CONFIG=/home/ajmwagar/.config/theseus/inference.toml
+Environment=THESEUS_IMAGE_INFERENCE_PROFILE=opencode-go
+ExecStart=/home/ajmwagar/.local/bin/loamd-gateway serve --socket /home/ajmwagar/.local/share/loam/loamd.sock --root /home/ajmwagar/.local/share/fungos/commands --image-runtime /home/ajmwagar/work/mcp-gateway-loam-1214/gateway/runtime/soil-image-theseus.py --no-publish-leases --log-dir /home/ajmwagar/.local/state/loam/logs
+ExecStartPost=/home/ajmwagar/work/mcp-gateway-loam-1214/gateway/scripts/ensure-theseus-image.sh
+Restart=always
+RestartSec=1
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
