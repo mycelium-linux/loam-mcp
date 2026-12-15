@@ -88,6 +88,7 @@ CASES = [
     ("vfs_list", {"desktop": "personal", "prefix": "journals", "limit": 2}),
     ("vfs_list", {"desktop": "fpl", "limit": 2}),
     ("vfs_list", {"desktop": "mycelium", "limit": 1}),
+    ("vfs_list", {"desktop": "fpl", "prefix": "projects/kurts-law", "limit": 5}),
     ("vfs_list", {"desktop": "personal", "prefix": "../x"}),
     ("vfs_list", {"desktop": "bogus"}),
     ("vfs_stat", {"desktop": "personal", "path": "journals/personal-private-journal-1209.ipynb"}),

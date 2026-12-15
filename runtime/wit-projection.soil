@@ -467,10 +467,9 @@
                                         (list :truncated (> total (+ offset limit)))))))))))))))))))
 
 (defun w/entry-under-prefix (entry prefix)
-  (let ((p (str (field entry :path)))
-        (base (string-replace prefix "/" "")))
+  (let ((p (str (field entry :path))))
     (or (= p prefix)
-        (w/prefix? p (str base "/")))))
+        (w/prefix? p (str prefix "/")))))
 
 (defun w/tail (text n)
   (let ((chars (string-chars (str text))))

@@ -63,7 +63,7 @@ impl Config {
                 env::var("LOAM_GATEWAY_UPSTREAM_TIMEOUT_MS")
                     .ok()
                     .and_then(|value| value.parse().ok())
-                    .unwrap_or(90_000),
+                    .unwrap_or(100_000),
             ),
             eval_timeout: Duration::from_millis(
                 env::var("LOAM_GATEWAY_EVAL_TIMEOUT_MS")

@@ -81,6 +81,9 @@ async fn main() -> anyhow::Result<()> {
     let http = reqwest::Client::builder()
         .timeout(cfg.upstream_timeout)
         .pool_max_idle_per_host(64)
+        // Retire pooled connections well before the Node connector's 65s
+        // keepAliveTimeout so a proxied call never reuses a peer-closed socket.
+        .pool_idle_timeout(Duration::from_secs(15))
         .tcp_keepalive(Duration::from_secs(30))
         .build()?;
     let upstreams = cfg
@@ -204,6 +207,7 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
     };
 
     let merge_catalog = method == "tools/list" && app.cfg.wit_catalog && app.wit.is_some();
+    let replay_safe = method != "tools/call" || tool.map(is_replay_safe_tool).unwrap_or(false);
     let response = if method == "tools/call" {
         match tool {
             Some(name)
@@ -215,7 +219,7 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
                 native_wit(&app, &headers, &request, &request_id, name).await
             }
             _ => {
-                let response = proxy(&app, &headers, &body, control, false).await;
+                let response = proxy(&app, &headers, &body, control, false, replay_safe).await;
                 if tool.map(|name| name.starts_with("directors_")).unwrap_or(false) {
                     app.director_cache.invalidate().await;
                 }
@@ -224,7 +228,7 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             }
         }
     } else {
-        proxy(&app, &headers, &body, control, merge_catalog).await
+        proxy(&app, &headers, &body, control, merge_catalog, replay_safe).await
     };
     drop(permit);
     response
@@ -247,6 +251,45 @@ fn wit_native_enabled(app: &App, name: &str) -> bool {
         return false;
     };
     app.wit_families.contains(&tool.family) && wit::soil_supports(name)
+}
+
+fn is_replay_safe_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "auth_whoami"
+            | "tool_list"
+            | "providers_list"
+            | "agents_list"
+            | "agents_get"
+            | "agents_status"
+            | "agents_transcript"
+            | "agents_batch"
+            | "agents_events"
+            | "tasks_list"
+            | "tasks_get"
+            | "tasks_manifest"
+            | "tasks_objective"
+            | "vfs_list"
+            | "vfs_stat"
+            | "vfs_read"
+            | "vfs_search"
+            | "vfs_get"
+            | "docs_list"
+            | "docs_read"
+            | "sheets_read"
+            | "desktops_list"
+            | "sessions_list"
+            | "sessions_search"
+            | "sessions_transcript"
+            | "spores_list"
+            | "spores_inspect"
+            | "directors_list"
+            | "directors_get"
+            | "directors_inspect"
+            | "directors_capacity_state"
+            | "directors_backlog_plan"
+            | "directors_events"
+    )
 }
 
 fn is_control_tool(name: &str) -> bool {
@@ -796,19 +839,37 @@ fn merge_wit_catalog(app: &Shared, bytes: &Bytes) -> Vec<u8> {
     serde_json::to_vec(&value).unwrap_or_else(|_| bytes.to_vec())
 }
 
-async fn proxy(app: &Shared, headers: &HeaderMap, body: &Bytes, control: bool, merge_catalog: bool) -> Response {
+async fn proxy(
+    app: &Shared,
+    headers: &HeaderMap,
+    body: &Bytes,
+    control: bool,
+    merge_catalog: bool,
+    replay_safe: bool,
+) -> Response {
     let upstream = choose_upstream(app);
     upstream.inflight.fetch_add(1, Ordering::Relaxed);
-    let result = async {
+    let mut attempt = 0;
+    let result = loop {
+        attempt += 1;
         let mut builder = app
             .http
             .post(format!("{}/mcp", upstream.url))
             .header("content-type", "application/json")
             .body(body.clone());
         builder = forward_headers(builder, headers);
-        builder.send().await
-    }
-    .await;
+        if attempt > 1 {
+            builder = builder.header("connection", "close");
+        }
+        match builder.send().await {
+            Ok(response) => break Ok(response),
+            Err(error) if attempt == 1 && replay_safe => {
+                warn!(upstream = %upstream.url, %error, "upstream proxy send failed; retrying once on a fresh connection");
+                continue;
+            }
+            Err(error) => break Err(error),
+        }
+    };
     upstream.inflight.fetch_sub(1, Ordering::Relaxed);
     match result {
         Ok(response) => {
