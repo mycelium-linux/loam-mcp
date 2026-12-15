@@ -80,6 +80,8 @@ def tool(base, name, arguments, request_id="parity"):
 
 
 def strip_telemetry(value):
+    if isinstance(value, list):
+        return [strip_telemetry(item) for item in value]
     if not isinstance(value, dict):
         return value
     value = dict(value)
@@ -94,16 +96,7 @@ def strip_telemetry(value):
         "last_wake_at",
     ):
         value.pop(key, None)
-    for key in ("directors", "record"):
-        if isinstance(value.get(key), dict):
-            value[key] = strip_telemetry(value[key])
-        elif isinstance(value.get(key), list):
-            value[key] = [strip_telemetry(item) for item in value[key]]
-    if isinstance(value.get("director"), dict):
-        value["director"] = strip_telemetry(value["director"])
-    if isinstance(value.get("scheduler"), dict):
-        value["scheduler"] = strip_telemetry(value["scheduler"])
-    return value
+    return {key: strip_telemetry(item) for key, item in value.items()}
 
 
 def compare(label, left, right):

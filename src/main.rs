@@ -1,6 +1,7 @@
 mod config;
 mod directors;
 mod loam;
+mod wit;
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -60,6 +61,9 @@ struct App {
     image_lock: Arc<Mutex<()>>,
     auth_cache: Arc<Mutex<HashMap<u64, AuthEntry>>>,
     metrics: Arc<Metrics>,
+    wit: Option<Arc<wit::WitCatalog>>,
+    wit_families: std::collections::BTreeSet<String>,
+    wit_cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
 }
 
 type Shared = Arc<App>;
@@ -90,6 +94,21 @@ async fn main() -> anyhow::Result<()> {
         })
         .collect::<Vec<_>>();
     let data_permits = cfg.max_concurrency.saturating_sub(cfg.control_reserve).max(1);
+    let wit_families = wit::enabled_families(&cfg.wit_families);
+    let wit = if wit_families.is_empty() {
+        None
+    } else {
+        match wit::WitCatalog::load(std::path::Path::new(&cfg.wit_dir)) {
+            Ok(catalog) => {
+                info!(tools = catalog.len(), dir = %cfg.wit_dir, "loaded WIT MCP projection catalog");
+                Some(Arc::new(catalog))
+            }
+            Err(error) => {
+                warn!(dir = %cfg.wit_dir, error = %format!("{error:#}"), "WIT projection catalog unavailable; using proxy only");
+                None
+            }
+        }
+    };
     let app = Arc::new(App {
         loam: LoamClient::new(
             cfg.socket.clone(),
@@ -106,6 +125,9 @@ async fn main() -> anyhow::Result<()> {
         http,
         upstreams,
         cfg,
+        wit,
+        wit_families,
+        wit_cache: Arc::new(Mutex::new(HashMap::new())),
     });
 
     let listen = app.cfg.listen.clone();
@@ -181,6 +203,7 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
         }
     };
 
+    let merge_catalog = method == "tools/list" && app.cfg.wit_catalog && app.wit.is_some();
     let response = if method == "tools/call" {
         match tool {
             Some(name)
@@ -188,16 +211,20 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             {
                 native_director(&app, &headers, &request, &request_id, name).await
             }
+            Some(name) if wit_native_enabled(&app, name) => {
+                native_wit(&app, &headers, &request, &request_id, name).await
+            }
             _ => {
-                let response = proxy(&app, &headers, &body, control).await;
+                let response = proxy(&app, &headers, &body, control, false).await;
                 if tool.map(|name| name.starts_with("directors_")).unwrap_or(false) {
                     app.director_cache.invalidate().await;
                 }
+                app.wit_cache.lock().await.clear();
                 response
             }
         }
     } else {
-        proxy(&app, &headers, &body, control).await
+        proxy(&app, &headers, &body, control, merge_catalog).await
     };
     drop(permit);
     response
@@ -212,6 +239,16 @@ async fn acquire(app: Shared, control: bool) -> Result<tokio::sync::OwnedSemapho
     sem.try_acquire_owned()
 }
 
+fn wit_native_enabled(app: &App, name: &str) -> bool {
+    let Some(catalog) = app.wit.as_ref() else {
+        return false;
+    };
+    let Some(tool) = catalog.tool(name) else {
+        return false;
+    };
+    app.wit_families.contains(&tool.family) && wit::soil_supports(name)
+}
+
 fn is_control_tool(name: &str) -> bool {
     name.starts_with("directors_")
         || name.starts_with("agents_")
@@ -219,6 +256,228 @@ fn is_control_tool(name: &str) -> bool {
         || name.starts_with("capabilities_")
         || name == "tool_list"
         || name == "tool_call"
+}
+
+fn soil_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn wit_context_env() -> Value {
+    let keys = [
+        ("principals", "MYCELIUM_MCP_PRINCIPALS"),
+        ("desktops_dir", "MYCELIUM_MCP_DESKTOPS_DIR"),
+        ("desktop_books", "MYCELIUM_MCP_DESKTOP_BOOKS"),
+        ("default_desktop", "MYCELIUM_MCP_DEFAULT_DESKTOP"),
+        ("vfs_bin", "MYCELIUM_VFS_BIN"),
+        ("mb_bin", "MYCELIUM_MB_BIN"),
+        ("mb_policy", "MYCELIUM_MB_POLICY"),
+        ("tasks_lineage", "MYCELIUM_TASKS_LINEAGE"),
+        ("task_projects", "MYCELIUM_MCP_TASK_PROJECTS"),
+        ("projects", "MYCELIUM_MCP_PROJECTS"),
+        ("default_principal", "MYCELIUM_MCP_DEFAULT_PRINCIPAL"),
+        ("state_dir", "MYCELIUM_MCP_STATE"),
+        ("docs_origin", "MYCELIUM_DOCS_ORIGIN"),
+        ("docs_desktop", "MYCELIUM_MCP_DOCS_DESKTOP"),
+        ("providers_dir", "MYCELIUM_MCP_PROVIDERS_DIR"),
+    ];
+    let mut env = serde_json::Map::new();
+    if let Ok(home) = std::env::var("HOME") {
+        env.insert("home".into(), json!(home));
+    }
+    for (key, name) in keys {
+        if let Ok(value) = std::env::var(name) {
+            env.insert(key.into(), json!(value));
+        }
+    }
+    Value::Object(env)
+}
+
+fn wit_context(headers: &HeaderMap, auth: &AuthEntry, request_id: &Value) -> Value {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    json!({
+        "principal": auth.principal,
+        "request_id": request_id,
+        "tenant": header("x-mycelium-tenant"),
+        "headers": {
+            "tenant": header("x-mycelium-tenant"),
+            "scopes": header("x-mycelium-scopes"),
+            "issuer": header("x-mycelium-issuer"),
+            "subject": header("x-mycelium-subject"),
+            "audience": header("x-mycelium-audience"),
+            "client": header("x-mycelium-client"),
+            "consent": header("x-mycelium-consent"),
+            "roles": header("x-mycelium-roles"),
+            "acting_for": header("x-mycelium-acting-for"),
+            "has_delegation": !header("x-mycelium-delegation").is_empty(),
+        },
+        "env": wit_context_env(),
+    })
+}
+
+fn tool_value_response(request_id: &Value, value: Value) -> Response {
+    let content = value
+        .get("mcp_content")
+        .or_else(|| value.get("__content"))
+        .and_then(Value::as_array)
+        .cloned();
+    if let Some(content) = content {
+        let mut structured = value;
+        if let Some(object) = structured.as_object_mut() {
+            object.remove("mcp_content");
+            object.remove("__content");
+        }
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "content": content,
+                    "structuredContent": structured,
+                    "isError": false
+                }
+            }),
+        );
+    }
+    let text = serde_json::to_string_pretty(&value).unwrap_or_default();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {
+                "content": [{"type": "text", "text": text}],
+                "structuredContent": value,
+                "isError": false
+            }
+        }),
+    )
+}
+
+async fn native_wit(
+    app: &Shared,
+    headers: &HeaderMap,
+    request: &Value,
+    request_id: &Value,
+    name: &str,
+) -> Response {
+    let args = request
+        .get("params")
+        .and_then(|params| params.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let auth = match authorize(app, headers, name).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
+    let cache_key = format!(
+        "{:x}\0{}\0{}\0{}",
+        header_hash(headers),
+        auth.principal,
+        name,
+        args_json
+    );
+    {
+        let cache = app.wit_cache.lock().await;
+        if let Some((at, value)) = cache.get(&cache_key) {
+            if at.elapsed() < app.cfg.wit_cache {
+                app.metrics.native_director.fetch_add(1, Ordering::Relaxed);
+                return tool_value_response(request_id, value.clone());
+            }
+        }
+    }
+    let ctx_json = serde_json::to_string(&wit_context(headers, &auth, request_id))
+        .unwrap_or_else(|_| "{}".into());
+    let source = format!(
+        "(wit/call {} {} {})",
+        soil_string(name),
+        soil_string(&args_json),
+        soil_string(&ctx_json)
+    );
+    let _image = app.image_lock.lock().await;
+    let result = app.loam.eval(&source).await;
+    match result {
+        Ok(value) => {
+            if let Some(error) = value.get("__mcp_error") {
+                app.metrics.errors.fetch_add(1, Ordering::Relaxed);
+                let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32004);
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("native WIT tool failed");
+                let kind = error.get("kind").and_then(Value::as_str);
+                let data = error.get("data").cloned().unwrap_or(Value::Null);
+                let status = match kind {
+                    Some("busy") => StatusCode::TOO_MANY_REQUESTS,
+                    Some("timeout") => StatusCode::GATEWAY_TIMEOUT,
+                    Some("dependency_unavailable") => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::OK,
+                };
+                let data = if data.is_null() { None } else { Some(data) };
+                let rpc_kind = if matches!(
+                    kind,
+                    Some("busy" | "timeout" | "dependency_unavailable" | "overloaded")
+                ) {
+                    kind
+                } else {
+                    None
+                };
+                return json_response(
+                    status,
+                    rpc_error(request_id.clone(), code, message, data, rpc_kind),
+                );
+            }
+            app.metrics.native_director.fetch_add(1, Ordering::Relaxed);
+            app.wit_cache
+                .lock()
+                .await
+                .insert(cache_key, (Instant::now(), value.clone()));
+            tool_value_response(request_id, value)
+        }
+        Err(error) => {
+            app.metrics.errors.fetch_add(1, Ordering::Relaxed);
+            let retryable = error.retryable();
+            let status = match error {
+                loam::LoamError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            json_response(
+                status,
+                rpc_error(
+                    request_id.clone(),
+                    -32011,
+                    error.to_string(),
+                    Some(json!({
+                        "dependency": "loam",
+                        "kind": error.kind(),
+                        "retryable": retryable,
+                        "tool": name
+                    })),
+                    Some("dependency_unavailable"),
+                ),
+            )
+        }
+    }
 }
 
 async fn native_director(
@@ -332,7 +591,7 @@ async fn authorize(app: &Shared, headers: &HeaderMap, tool: &str) -> Result<Auth
         "method": "tools/call",
         "params": {
             "name": "tool_list",
-            "arguments": {"query": tool_query(tool), "limit": 100}
+            "arguments": {"query": "", "limit": 100}
         }
     });
     let upstream = choose_upstream(app);
@@ -427,13 +686,6 @@ async fn authorize(app: &Shared, headers: &HeaderMap, tool: &str) -> Result<Auth
     Ok(entry)
 }
 
-fn tool_query(tool: &str) -> String {
-    if let Some((prefix, _)) = tool.split_once('_') {
-        prefix.to_string()
-    } else {
-        tool.to_string()
-    }
-}
 
 fn header_hash(headers: &HeaderMap) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -516,7 +768,35 @@ fn choose_upstream(app: &Shared) -> Upstream {
         .unwrap_or_else(|| app.upstreams[0].clone())
 }
 
-async fn proxy(app: &Shared, headers: &HeaderMap, body: &Bytes, control: bool) -> Response {
+fn merge_wit_catalog(app: &Shared, bytes: &Bytes) -> Vec<u8> {
+    let Some(catalog) = app.wit.as_ref() else {
+        return bytes.to_vec();
+    };
+    let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else {
+        return bytes.to_vec();
+    };
+    let Some(tools) = value
+        .get_mut("result")
+        .and_then(|result| result.get_mut("tools"))
+        .and_then(Value::as_array_mut)
+    else {
+        return bytes.to_vec();
+    };
+    for slot in tools.iter_mut() {
+        let Some(name) = slot.get("name").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        let Some(tool) = catalog.tool(&name) else {
+            continue;
+        };
+        if app.wit_families.contains(&tool.family) {
+            *slot = wit::tool_entry(tool);
+        }
+    }
+    serde_json::to_vec(&value).unwrap_or_else(|_| bytes.to_vec())
+}
+
+async fn proxy(app: &Shared, headers: &HeaderMap, body: &Bytes, control: bool, merge_catalog: bool) -> Response {
     let upstream = choose_upstream(app);
     upstream.inflight.fetch_add(1, Ordering::Relaxed);
     let result = async {
@@ -535,7 +815,13 @@ async fn proxy(app: &Shared, headers: &HeaderMap, body: &Bytes, control: bool) -
             let status = response.status();
             let headers = response.headers().clone();
             let bytes = match response.bytes().await {
-                Ok(bytes) => bytes,
+                Ok(bytes) => {
+                    if merge_catalog && status.is_success() {
+                        Bytes::from(merge_wit_catalog(app, &bytes))
+                    } else {
+                        bytes
+                    }
+                }
                 Err(error) => {
                     app.metrics.upstream_errors.fetch_add(1, Ordering::Relaxed);
                     return json_response(
@@ -657,6 +943,12 @@ async fn health(State(app): State<Shared>) -> Response {
             "native": match app.cfg.native {
                 NativeMode::None => "none",
                 NativeMode::Directors => "directors",
+            },
+            "wit": {
+                "loaded": app.wit.is_some(),
+                "tools": app.wit.as_ref().map(|catalog| catalog.len()).unwrap_or(0),
+                "families": app.wit_families.iter().collect::<Vec<_>>(),
+                "catalog": app.cfg.wit_catalog,
             },
             "image": app.cfg.image,
             "socket": app.cfg.socket,

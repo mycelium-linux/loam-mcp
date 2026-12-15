@@ -1,0 +1,147 @@
+{
+  "upstream": "http://127.0.0.1:18798/mcp",
+  "gateway": "http://127.0.0.1:18796/mcp",
+  "sample": 7,
+  "tools": {
+    "desktops_list:": {
+      "mjs": {
+        "cold_ms": 33.42,
+        "p50_ms": 25.875,
+        "p95_ms": 28.02,
+        "min_ms": 21.227,
+        "max_ms": 28.02,
+        "samples": 7,
+        "errors": 0
+      },
+      "gateway": {
+        "cold_ms": 230.877,
+        "p50_ms": 0.461,
+        "p95_ms": 0.61,
+        "min_ms": 0.401,
+        "max_ms": 0.61,
+        "samples": 7,
+        "errors": 0
+      }
+    },
+    "vfs_list:desktop=personal,limit=10": {
+      "mjs": {
+        "cold_ms": 37.987,
+        "p50_ms": 36.5,
+        "p95_ms": 41.554,
+        "min_ms": 33.721,
+        "max_ms": 41.554,
+        "samples": 7,
+        "errors": 0
+      },
+      "gateway": {
+        "cold_ms": 136.195,
+        "p50_ms": 0.437,
+        "p95_ms": 0.564,
+        "min_ms": 0.427,
+        "max_ms": 0.564,
+        "samples": 7,
+        "errors": 0
+      }
+    },
+    "vfs_stat:desktop=personal,path=journals/personal-private-journal-1209.ipynb": {
+      "mjs": {
+        "cold_ms": 34.782,
+        "p50_ms": 35.019,
+        "p95_ms": 35.442,
+        "min_ms": 32.925,
+        "max_ms": 35.442,
+        "samples": 7,
+        "errors": 0
+      },
+      "gateway": {
+        "cold_ms": 166.328,
+        "p50_ms": 0.371,
+        "p95_ms": 0.562,
+        "min_ms": 0.356,
+        "max_ms": 0.562,
+        "samples": 7,
+        "errors": 0
+      }
+    },
+    "vfs_read:desktop=personal,limit=200,path=journals/personal-private-journal-1209.ipynb": {
+      "mjs": {
+        "cold_ms": 43.079,
+        "p50_ms": 42.397,
+        "p95_ms": 68.984,
+        "min_ms": 41.631,
+        "max_ms": 68.984,
+        "samples": 7,
+        "errors": 0
+      },
+      "gateway": {
+        "cold_ms": 143.621,
+        "p50_ms": 0.366,
+        "p95_ms": 0.473,
+        "min_ms": 0.324,
+        "max_ms": 0.473,
+        "samples": 7,
+        "errors": 0
+      }
+    },
+    "tasks_list:desktop=fpl,limit=10": {
+      "mjs": {
+        "cold_ms": 320.031,
+        "p50_ms": 316.762,
+        "p95_ms": 321.135,
+        "min_ms": 312.207,
+        "max_ms": 321.135,
+        "samples": 7,
+        "errors": 0
+      },
+      "gateway": {
+        "cold_ms": 481.095,
+        "p50_ms": 1.449,
+        "p95_ms": 2.095,
+        "min_ms": 1.389,
+        "max_ms": 2.095,
+        "samples": 7,
+        "errors": 0
+      }
+    },
+    "tasks_get:desktop=fpl,task_id=transmog-4vkr": {
+      "mjs": {
+        "cold_ms": 436.353,
+        "p50_ms": 382.842,
+        "p95_ms": 399.588,
+        "min_ms": 379.627,
+        "max_ms": 399.588,
+        "samples": 7,
+        "errors": 0
+      },
+      "gateway": {
+        "cold_ms": 477.895,
+        "p50_ms": 0.386,
+        "p95_ms": 0.5,
+        "min_ms": 0.365,
+        "max_ms": 0.5,
+        "samples": 7,
+        "errors": 0
+      }
+    },
+    "tasks_manifest:desktop=fpl": {
+      "mjs": {
+        "cold_ms": 202.115,
+        "p50_ms": 199.615,
+        "p95_ms": 206.016,
+        "min_ms": 195.961,
+        "max_ms": 206.016,
+        "samples": 7,
+        "errors": 0
+      },
+      "gateway": {
+        "cold_ms": 319.955,
+        "p50_ms": 0.472,
+        "p95_ms": 0.539,
+        "min_ms": 0.437,
+        "max_ms": 0.539,
+        "samples": 7,
+        "errors": 0
+      }
+    }
+  }
+}

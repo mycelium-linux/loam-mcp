@@ -76,3 +76,41 @@ The Soil JSON decoder is slow per lane record (`dm/lane-list-result` ~2s).
 Native list reads raw record entry bodies (~70-105ms) and decodes JSON in Rust.
 Single-director reads use `ds/get-at` + `dm/view-current-at` (~130ms) with a
 500ms projection cache invalidated after proxied Director writes.
+
+## WIT family projection (incremental migration)
+
+The residual tool families are contracted under `wit/mcp-tools/families.wit`.
+`scripts/gen-wit-contracts.py` generated the checked-in contracts from the live
+MCP catalog snapshot; `src/wit.rs` decodes them at startup with `wit-parser` and
+builds the MCP catalog from WIT docs/types (no hand-maintained duplicate table).
+
+Enable families per environment (`LOAM_GATEWAY_WIT_FAMILIES`, comma-separated):
+
+```text
+desktops  desktops_list
+vfs       vfs_list, vfs_stat, vfs_read   (write/upload/search/get/media proxy)
+docs      docs_list, docs_read, sheets_read (writes proxy)
+tasks     tasks_list, tasks_get, tasks_objective, tasks_manifest (writes proxy)
+```
+
+`LOAM_GATEWAY_WIT_CATALOG=1` merges WIT-generated entries into `tools/list` for
+enabled families. Every native call still authorizes through the connector's
+`tool_list` with the caller's headers (cached), and WIT reads execute in the
+persistent Loam Soil image via `runtime/wit-projection.soil`. Results are cached
+for `LOAM_GATEWAY_WIT_CACHE_MS` (default 1000ms) and invalidated after any
+proxied tool call. Removing a family from `LOAM_GATEWAY_WIT_FAMILIES` and
+restarting is the per-family rollback; `scripts/rollback.sh` remains full
+rollback to the Node connector.
+
+Gates:
+
+```sh
+python3 tests/wit_parity.py      # WIT catalog + per-tool parity vs connector
+python3 bench/wit_bench.py       # p50/p95 per migrated tool (cold + warm)
+```
+
+Remaining proxied paths are explicit: mutating tools (idempotency/sensitive/
+write gates), agents/providers/journals families (signed delegation and fleet
+state), and vfs transfer/media tools. The Soil image is still hosted through
+loamd's external source-image runtime rather than the compiled in-process WASM
+image.

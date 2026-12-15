@@ -1,0 +1,1137 @@
+// Generated from an MCP tools/list snapshot by scripts/gen-wit-contracts.py.
+// WIT is the contract source; the gateway derives the MCP catalog from this file.
+package fpl:mcp-tools@0.1.0;
+
+interface types {
+  type json-string = string;
+  enum tool-error { denied, unauthorized, not-found, invalid, conflict, busy, unavailable, io }
+  enum effect { read, write, sensitive }
+}
+
+interface tasks {
+  use types.{json-string, tool-error};
+  record tasks-list-args {
+    desktop: option<string>,
+    project: option<string>,
+    ready: option<bool>,
+    blocked: option<bool>,
+    all: option<bool>,
+    status: option<string>,
+    issue-type: option<string>,
+    type-arg: option<string>,
+    assignee: option<string>,
+    label: option<string>,
+    query: option<string>,
+    limit: option<s64>,
+    cursor: option<string>,
+  }
+  /// List bounded Marbles tasks with explicit store-wide/project scope, cursor, ready/blocked/status/type/assignee/label/text filters, and exact lineage. Never claims a store-wide total it did not fetch.
+  /// @mcp.tool tasks_list
+  /// @mcp.family tasks
+  /// @mcp.interface tasks
+  /// @mcp.function list-op
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"tasks","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"project":{"type":"string"},"ready":{"type":"boolean"},"blocked":{"type":"boolean"},"all":{"type":"boolean"},"status":{"type":"string"},"issue_type":{"type":"string"},"type":{"type":"string"},"assignee":{"type":"string"},"label":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string"}}}
+  list-op: func(args: tasks-list-args) -> result<json-string, tool-error>;
+  record tasks-get-args {
+    desktop: option<string>,
+    task-id: string,
+    allow-other-lineage: option<bool>,
+  }
+  /// Inspect one Marbles task, its dependencies, evidence, and current revision in the selected Desktop lineage. The other lineage is probed only with explicit allow_other_lineage, and is labelled split_lineage.
+  /// @mcp.tool tasks_get
+  /// @mcp.family tasks
+  /// @mcp.interface tasks
+  /// @mcp.function get
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"tasks","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"task_id":{"type":"string"},"allow_other_lineage":{"type":"boolean"}},"required":["task_id"]}
+  get: func(args: tasks-get-args) -> result<json-string, tool-error>;
+  record tasks-objective-args {
+    goal-id: string,
+  }
+  /// Read one goal/objective tree with progress. Hierarchy is project-local; cross-project blockers are dependency edges.
+  /// @mcp.tool tasks_objective
+  /// @mcp.family tasks
+  /// @mcp.interface tasks
+  /// @mcp.function objective
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"tasks","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"goal_id":{"type":"string"}},"required":["goal_id"]}
+  objective: func(args: tasks-objective-args) -> result<json-string, tool-error>;
+  record tasks-create-args {
+    /// Authorized Desktop id; omit only when the principal has a configured default.
+    desktop: option<string>,
+    /// Marbles project slug inside the caller's existing task-write scope.
+    project: string,
+    /// Bounded task title.
+    title: string,
+    /// Bounded task description; no credential or prompt content.
+    description: option<string>,
+    /// Canonical Marbles issue type, e.g. task, bug, feature, epic, decision or goal.
+    issue-type: option<string>,
+    /// Marbles priority; 0 is highest.
+    priority: option<s64>,
+    /// Labels as a bounded array or comma-separated string.
+    labels: option<string>,
+    /// Optional parent task id in the same project.
+    parent: option<string>,
+    /// Optional external reference.
+    external-ref: option<string>,
+    /// Optional Unix availability time.
+    available-at: option<s64>,
+    /// Optional bounded metadata object.
+    metadata: option<string>,
+    /// Explicit canonical task id; omit to derive one from idempotency_key.
+    task-id: option<string>,
+    /// Stable retry key; the connector derives a deterministic task id and replays the same result.
+    idempotency-key: option<string>,
+    /// Return the proposal only; no Marbles write.
+    dry-run: option<bool>,
+    /// Optional correlation id for audit.
+    request-id: option<string>,
+  }
+  /// Create one typed canonical Marbles task. Requires explicit task write scope. Supply task_id or idempotency_key for replay-safe creation; dry_run returns the proposal without writing. This tool cannot submit a generic prompt or dispatch an agent.
+  /// @mcp.tool tasks_create
+  /// @mcp.family tasks
+  /// @mcp.interface tasks
+  /// @mcp.function create
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"tasks","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"desktop":{"type":"string","minLength":1,"maxLength":80,"description":"Authorized Desktop id; omit only when the principal has a configured default."},"project":{"type":"string","minLength":1,"maxLength":200,"description":"Marbles project slug inside the caller's existing task-write scope."},"title":{"type":"string","minLength":1,"maxLength":512,"description":"Bounded task title."},"description":{"type":"string","maxLength":32768,"description":"Bounded task description; no credential or prompt content."},"issue_type":{"type":"string","minLength":1,"maxLength":40,"description":"Canonical Marbles issue type, e.g. task, bug, feature, epic, decision or goal."},"priority":{"type":"integer","minimum":0,"maximum":4,"description":"Marbles priority; 0 is highest."},"labels":{"oneOf":[{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":64}},{"type":"string","maxLength":1024}],"description":"Labels as a bounded array or comma-separated string."},"parent":{"type":"string","maxLength":200,"description":"Optional parent task id in the same project."},"external_ref":{"type":"string","maxLength":512,"description":"Optional external reference."},"available_at":{"type":"integer","minimum":0,"description":"Optional Unix availability time."},"metadata":{"type":"object","description":"Optional bounded metadata object."},"task_id":{"type":"string","minLength":1,"maxLength":200,"pattern":"^[A-Za-z0-9][A-Za-z0-9:._@/-]{0,199}$","description":"Explicit canonical task id; omit to derive one from idempotency_key."},"idempotency_key":{"type":"string","minLength":1,"maxLength":200,"description":"Stable retry key; the connector derives a deterministic task id and replays the same result."},"dry_run":{"type":"boolean","description":"Return the proposal only; no Marbles write."},"request_id":{"type":"string","maxLength":200,"description":"Optional correlation id for audit."}},"required":["project","title"]}
+  create: func(args: tasks-create-args) -> result<json-string, tool-error>;
+  record tasks-update-args {
+    desktop: option<string>,
+    task-id: string,
+    expect-revision: option<s64>,
+    title: option<string>,
+    description: option<string>,
+    append-notes: option<string>,
+    status: option<string>,
+    priority: option<s64>,
+    metadata: option<string>,
+    idempotency-key: option<string>,
+    dry-run: option<bool>,
+  }
+  /// Update priority/status/title/description/metadata with revision CAS. Requires the current revision; a stale revision is refused, not overwritten.
+  /// @mcp.tool tasks_update
+  /// @mcp.family tasks
+  /// @mcp.interface tasks
+  /// @mcp.function update
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"tasks","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"task_id":{"type":"string"},"expect_revision":{"type":"integer","minimum":0},"title":{"type":"string"},"description":{"type":"string"},"append_notes":{"type":"string"},"status":{"type":"string","enum":["open","in_progress","review","blocked","deferred","closed"]},"priority":{"type":"integer","minimum":0,"maximum":4},"metadata":{"type":"object"},"idempotency_key":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["task_id"]}
+  update: func(args: tasks-update-args) -> result<json-string, tool-error>;
+  record tasks-dependency-args {
+    desktop: option<string>,
+    action: string,
+    child: string,
+    parent: string,
+    dry-run: option<bool>,
+  }
+  /// Add or remove a dependency edge with cycle validation. The child must be in write scope; cross-project parents are allowed as edges.
+  /// @mcp.tool tasks_dependency
+  /// @mcp.family tasks
+  /// @mcp.interface tasks
+  /// @mcp.function dependency
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"tasks","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"action":{"type":"string","enum":["add","remove"]},"child":{"type":"string"},"parent":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["action","child","parent"]}
+  dependency: func(args: tasks-dependency-args) -> result<json-string, tool-error>;
+  record tasks-claim-args {
+    desktop: option<string>,
+    task-id: string,
+    action: option<string>,
+    assignee: option<string>,
+    human: option<bool>,
+    ttl-seconds: option<s64>,
+    dry-run: option<bool>,
+  }
+  /// Claim, touch, or release a task. Claims are compare-and-set; a live foreign claim is refused.
+  /// @mcp.tool tasks_claim
+  /// @mcp.family tasks
+  /// @mcp.interface tasks
+  /// @mcp.function claim
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"tasks","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"task_id":{"type":"string"},"action":{"type":"string","enum":["claim","touch","release"]},"assignee":{"type":"string"},"human":{"type":"boolean"},"ttl_seconds":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["task_id"]}
+  claim: func(args: tasks-claim-args) -> result<json-string, tool-error>;
+  record tasks-propose-args {
+    desktop: option<string>,
+    operations: option<list<string>>,
+    operation: option<string>,
+  }
+  /// Typed dry-run proposal. Validates and diffs one operation or up to 20 routine operations without writing; sensitive ops are refused.
+  /// @mcp.tool tasks_propose
+  /// @mcp.family tasks
+  /// @mcp.interface tasks
+  /// @mcp.function propose
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"tasks","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"operations":{"type":"array","maxItems":20,"items":{"type":"object"}},"operation":{"type":"object"}}}
+  propose: func(args: tasks-propose-args) -> result<json-string, tool-error>;
+  record tasks-bulk-args {
+    desktop: option<string>,
+    operations: list<string>,
+    dry-run: option<bool>,
+    confirm: option<bool>,
+    idempotency-key: option<string>,
+  }
+  /// Preview a bounded bulk grooming plan (default dry_run) and apply only routine ops with confirm:true. Sensitive close/merge/migration ops are rejected; no broad grant.
+  /// @mcp.tool tasks_bulk
+  /// @mcp.family tasks
+  /// @mcp.interface tasks
+  /// @mcp.function bulk
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"tasks","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"operations":{"type":"array","maxItems":20,"items":{"type":"object"}},"dry_run":{"type":"boolean"},"confirm":{"type":"boolean"},"idempotency_key":{"type":"string"}},"required":["operations"]}
+  bulk: func(args: tasks-bulk-args) -> result<json-string, tool-error>;
+  record tasks-close-args {
+    desktop: option<string>,
+    task-id: string,
+    pr: option<string>,
+    commit: option<string>,
+    ack: option<string>,
+    reason: option<string>,
+    confirm: bool,
+    approval: string,
+  }
+  /// Sensitive: close one task with PR/commit or explicit acknowledgement. Separate sensitive grant and explicit approval are required.
+  /// @mcp.tool tasks_close
+  /// @mcp.family tasks
+  /// @mcp.interface tasks
+  /// @mcp.function close
+  /// @mcp.effect sensitive
+  /// @mcp.scope mcp:tasks:sensitive
+  /// @mcp.sensitive true
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"tasks","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"task_id":{"type":"string"},"pr":{"type":"string"},"commit":{"type":"string"},"ack":{"type":"string"},"reason":{"type":"string"},"confirm":{"type":"boolean"},"approval":{"type":"object","properties":{"reason":{"type":"string"},"approver":{"type":"string"}},"required":["reason","approver"]}},"required":["task_id","confirm","approval"]}
+  close: func(args: tasks-close-args) -> result<json-string, tool-error>;
+  /// Export the Marbles command manifest: operations, scope, CAS/idempotency, and read/routine/sensitive authority. Gateway discovery only; it grants nothing.
+  /// @mcp.tool tasks_manifest
+  /// @mcp.family tasks
+  /// @mcp.interface tasks
+  /// @mcp.function manifest
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"tasks","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{}}
+  manifest: func() -> result<json-string, tool-error>;
+}
+
+interface agents {
+  use types.{json-string, tool-error};
+  record agents-dispatch-args {
+    /// dispatch-<uuid> as returned by agents_send.
+    dispatch-id: string,
+    /// Device that owns the receipt. Only agora-one is readable from this connector.
+    device: option<string>,
+    /// Optional unique phrase expected in the transcript; proves the prompt reached the agent.
+    marker: option<string>,
+  }
+  /// Read back one dispatch id: the durable receipt, the fleet events for it, and an optional transcript marker. Reports the three records separately; never claims execution from an acceptance.
+  /// @mcp.tool agents_dispatch
+  /// @mcp.family agents
+  /// @mcp.interface agents
+  /// @mcp.function dispatch
+  /// @mcp.effect write
+  /// @mcp.scope mcp:dispatch
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"agents","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"dispatch_id":{"type":"string","description":"dispatch-<uuid> as returned by agents_send."},"device":{"type":"string","description":"Device that owns the receipt. Only agora-one is readable from this connector."},"marker":{"type":"string","description":"Optional unique phrase expected in the transcript; proves the prompt reached the agent."}},"required":["dispatch_id"]}
+  dispatch: func(args: agents-dispatch-args) -> result<json-string, tool-error>;
+  record agents-list-args {
+    limit: option<s64>,
+    offset: option<s64>,
+  }
+  /// List authorized agent sessions visible through Loam. Provider is metadata only.
+  /// @mcp.tool agents_list
+  /// @mcp.family agents
+  /// @mcp.interface agents
+  /// @mcp.function list-op
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"agents","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0}}}
+  list-op: func(args: agents-list-args) -> result<json-string, tool-error>;
+  record agents-get-args {
+    agent-id: string,
+  }
+  /// Inspect one authorized agent session and its current context revision.
+  /// @mcp.tool agents_get
+  /// @mcp.family agents
+  /// @mcp.interface agents
+  /// @mcp.function get
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"agents","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"agent_id":{"type":"string"}},"required":["agent_id"]}
+  get: func(args: agents-get-args) -> result<json-string, tool-error>;
+  record agents-create-args {
+    provider: option<string>,
+    /// Absolute project path inside the caller's authorized roots. For provider=theseus it must equal the declared native origin project (pinned worktree).
+    project: string,
+    name: option<string>,
+    task: string,
+    /// Optional; only deepseek-v4.1-flash is authorized. Omitted defaults to that model.
+    model: option<string>,
+    /// Optional parent session id. Provider=theseus refuses this because native session/new has no parent field.
+    parent: option<string>,
+    /// Optional fleet device for placement, e.g. neo. Provider=theseus accepts only the native origin device.
+    device: option<string>,
+    /// Optional Desktop assertion. Provider=theseus requires it to match the native origin Desktop.
+    desktop: option<string>,
+    idempotency-key: option<string>,
+  }
+  /// Create a bounded agent in an authorized project and dispatch its first task. Provider defaults to Pi. `provider=theseus` uses the declared native Theseus ACP origin only, pins the origin project, enforces admission, and never falls back to Pi.
+  /// @mcp.tool agents_create
+  /// @mcp.family agents
+  /// @mcp.interface agents
+  /// @mcp.function create
+  /// @mcp.effect write
+  /// @mcp.scope mcp:dispatch
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"agents","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"provider":{"type":"string","enum":["pi","theseus"],"default":"pi"},"project":{"type":"string","description":"Absolute project path inside the caller's authorized roots. For provider=theseus it must equal the declared native origin project (pinned worktree)."},"name":{"type":"string"},"task":{"type":"string"},"model":{"type":"string","description":"Optional; only deepseek-v4.1-flash is authorized. Omitted defaults to that model."},"parent":{"type":"string","description":"Optional parent session id. Provider=theseus refuses this because native session/new has no parent field."},"device":{"type":"string","description":"Optional fleet device for placement, e.g. neo. Provider=theseus accepts only the native origin device."},"desktop":{"type":"string","description":"Optional Desktop assertion. Provider=theseus requires it to match the native origin Desktop."},"idempotency_key":{"type":"string"}},"required":["project","task"]}
+  create: func(args: agents-create-args) -> result<json-string, tool-error>;
+  record agents-create-native-args {
+    /// Must equal the declared native Theseus origin project.
+    project: string,
+    name: option<string>,
+    task: string,
+    /// Optional; only deepseek-v4.1-flash is authorized.
+    model: option<string>,
+    /// Optional; must match the native origin device.
+    device: option<string>,
+    /// Optional; must match the native origin Desktop.
+    desktop: option<string>,
+    idempotency-key: option<string>,
+  }
+  /// Create and dispatch a bounded native Theseus agent. This narrow canonical operation exists for clients whose cached agents_create schema only advertises Pi; it always uses the native Theseus path, the declared pinned project, admission, idempotent receipt and no Pi fallback.
+  /// @mcp.tool agents_create_native
+  /// @mcp.family agents
+  /// @mcp.interface agents
+  /// @mcp.function create-native
+  /// @mcp.effect write
+  /// @mcp.scope mcp:dispatch
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"agents","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"project":{"type":"string","description":"Must equal the declared native Theseus origin project."},"name":{"type":"string"},"task":{"type":"string"},"model":{"type":"string","description":"Optional; only deepseek-v4.1-flash is authorized."},"device":{"type":"string","description":"Optional; must match the native origin device."},"desktop":{"type":"string","description":"Optional; must match the native origin Desktop."},"idempotency_key":{"type":"string"}},"required":["project","task"]}
+  create-native: func(args: agents-create-native-args) -> result<json-string, tool-error>;
+  record agents-status-args {
+    agent-id: string,
+  }
+  /// Inspect one agent's live phase, usage, last turn, and whether its bounded task is complete.
+  /// @mcp.tool agents_status
+  /// @mcp.family agents
+  /// @mcp.interface agents
+  /// @mcp.function status
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"agents","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"agent_id":{"type":"string"}},"required":["agent_id"]}
+  status: func(args: agents-status-args) -> result<json-string, tool-error>;
+  record agents-batch-args {
+    agent-ids: list<string>,
+    batch-id: option<string>,
+    wait-seconds: option<s64>,
+  }
+  /// Track completion for up to 20 agents. Uses live fleet state; it owns no scheduler or batch store.
+  /// @mcp.tool agents_batch
+  /// @mcp.family agents
+  /// @mcp.interface agents
+  /// @mcp.function batch
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"agents","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"agent_ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":20},"batch_id":{"type":"string"},"wait_seconds":{"type":"integer","minimum":0,"maximum":60}},"required":["agent_ids"]}
+  batch: func(args: agents-batch-args) -> result<json-string, tool-error>;
+  record agents-send-args {
+    agent-id: string,
+    prompt: string,
+    /// Ordinary dispatch is followUp. steer interrupts the current turn and requires authorized_by.
+    delivery: option<string>,
+    /// Required for steer: the human authority for urgent redirection.
+    authorized-by: option<string>,
+    expected-revision: option<s64>,
+    idempotency-key: option<string>,
+  }
+  /// Submit a prompt to an agent. Returns accepted dispatch identity; does not wait for inference.
+  /// @mcp.tool agents_send
+  /// @mcp.family agents
+  /// @mcp.interface agents
+  /// @mcp.function send
+  /// @mcp.effect write
+  /// @mcp.scope mcp:dispatch
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"agents","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"agent_id":{"type":"string"},"prompt":{"type":"string"},"delivery":{"type":"string","enum":["followUp","steer"],"default":"followUp","description":"Ordinary dispatch is followUp. steer interrupts the current turn and requires authorized_by."},"authorized_by":{"type":"string","description":"Required for steer: the human authority for urgent redirection."},"expected_revision":{"type":"integer"},"idempotency_key":{"type":"string"}},"required":["agent_id","prompt"]}
+  send: func(args: agents-send-args) -> result<json-string, tool-error>;
+  record agents-transcript-args {
+    agent-id: string,
+    limit: option<s64>,
+    before: option<s64>,
+  }
+  /// Read bounded transcript turns for an authorized agent.
+  /// @mcp.tool agents_transcript
+  /// @mcp.family agents
+  /// @mcp.interface agents
+  /// @mcp.function transcript
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"agents","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"agent_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200},"before":{"type":"integer"}},"required":["agent_id"]}
+  transcript: func(args: agents-transcript-args) -> result<json-string, tool-error>;
+  record agents-interrupt-args {
+    agent-id: string,
+  }
+  /// Request cancellation of an agent's current turn. Returns requested, not confirmed.
+  /// @mcp.tool agents_interrupt
+  /// @mcp.family agents
+  /// @mcp.interface agents
+  /// @mcp.function interrupt
+  /// @mcp.effect write
+  /// @mcp.scope mcp:dispatch
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"agents","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"agent_id":{"type":"string"}},"required":["agent_id"]}
+  interrupt: func(args: agents-interrupt-args) -> result<json-string, tool-error>;
+  record agents-events-args {
+    desktop: option<string>,
+    agent-id: option<string>,
+    cursor: option<string>,
+    since-ms: option<s64>,
+    limit: option<s64>,
+  }
+  /// Notification-only normalized turn completions from authorized agent sessions. Cursor-based, deduplicated, and distinct from task completion; it never dispatches work.
+  /// @mcp.tool agents_events
+  /// @mcp.family agents
+  /// @mcp.interface agents
+  /// @mcp.function events
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"agents","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"agent_id":{"type":"string"},"cursor":{"type":"string"},"since_ms":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}}
+  events: func(args: agents-events-args) -> result<json-string, tool-error>;
+}
+
+interface vfs {
+  use types.{json-string, tool-error};
+  record vfs-list-args {
+    desktop: option<string>,
+    prefix: option<string>,
+    limit: option<s64>,
+    cursor: option<string>,
+  }
+  /// List a bounded page of an authorized Desktop VFS directory, with content ids and stable vfs_refs.
+  /// @mcp.tool vfs_list
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function list-op
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"prefix":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500},"cursor":{"type":"string"}}}
+  list-op: func(args: vfs-list-args) -> result<json-string, tool-error>;
+  record vfs-stat-args {
+    desktop: option<string>,
+    path: string,
+  }
+  /// Stat one authorized Desktop VFS path: size, media type, version, content id and stable vfs_ref.
+  /// @mcp.tool vfs_stat
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function stat
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"}},"required":["path"]}
+  stat: func(args: vfs-stat-args) -> result<json-string, tool-error>;
+  record vfs-read-args {
+    desktop: option<string>,
+    path: option<string>,
+    cid: option<string>,
+    offset: option<s64>,
+    limit: option<s64>,
+    include-binary: option<bool>,
+  }
+  /// Read a bounded slice of a text artifact from an authorized Desktop VFS. Binary content is returned as metadata/content id, not a large base64 blob.
+  /// @mcp.tool vfs_read
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function read
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"cid":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":0,"maximum":1048576},"include_binary":{"type":"boolean"}},"required":[]}
+  read: func(args: vfs-read-args) -> result<json-string, tool-error>;
+  record vfs-get-args {
+    desktop: option<string>,
+    path: string,
+    content-id: option<string>,
+  }
+  /// Retrieve one authorized Desktop VFS image artifact. Returns an MCP image content block plus a vfs:// resource link after Desktop authorization, path canonicalization, content-id, byte-level image/MIME, dimension and size checks; transcript artifacts additionally require their manifest principal and SHA-256. No raw base64 is placed in text.
+  /// @mcp.tool vfs_get
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function get
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"content_id":{"type":"string"}},"required":["path"]}
+  get: func(args: vfs-get-args) -> result<json-string, tool-error>;
+  record vfs-search-args {
+    desktop: option<string>,
+    query: string,
+    limit: option<s64>,
+  }
+  /// Search authorized Desktop VFS paths by name. Bounded; returns stable refs and content ids.
+  /// @mcp.tool vfs_search
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function search
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200}},"required":["query"]}
+  search: func(args: vfs-search-args) -> result<json-string, tool-error>;
+  record vfs-mkdir-args {
+    desktop: option<string>,
+    path: string,
+  }
+  /// Create one directory in an authorized Desktop VFS. Existing paths are reported, not overwritten.
+  /// @mcp.tool vfs_mkdir
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function mkdir
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"}},"required":["path"]}
+  mkdir: func(args: vfs-mkdir-args) -> result<json-string, tool-error>;
+  record vfs-write-args {
+    desktop: option<string>,
+    path: string,
+    text: string,
+    media-type: option<string>,
+    idempotency-key: option<string>,
+  }
+  /// Create a text artifact in an authorized Desktop VFS. Create-only: an existing path is refused, never silently overwritten.
+  /// @mcp.tool vfs_write
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function write
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"text":{"type":"string"},"media_type":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["path","text"]}
+  write: func(args: vfs-write-args) -> result<json-string, tool-error>;
+  record vfs-upload-args {
+    desktop: option<string>,
+    path: string,
+    content-base64: string,
+    media-type: option<string>,
+  }
+  /// Create a small binary artifact in an authorized Desktop VFS from base64 (bounded at 64 KiB). Above that bound the result is upload_required with a staged tool workflow; no large base64 is placed in model context.
+  /// @mcp.tool vfs_upload
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function upload
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"content_base64":{"type":"string"},"media_type":{"type":"string"}},"required":["path","content_base64"]}
+  upload: func(args: vfs-upload-args) -> result<json-string, tool-error>;
+  record vfs-upload-begin-args {
+    desktop: option<string>,
+    path: string,
+    media-type: option<string>,
+    size: s64,
+    expected-sha256: option<string>,
+  }
+  /// Begin a resumable staged binary upload for one authorized Desktop path. Reserves a private staging handle with an exact byte size, chunk bound, quota and expiry. No artifact is visible in the VFS until vfs_upload_finalize.
+  /// @mcp.tool vfs_upload_begin
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function upload-begin
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"media_type":{"type":"string"},"size":{"type":"integer","minimum":0},"expected_sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"}},"required":["path","size"]}
+  upload-begin: func(args: vfs-upload-begin-args) -> result<json-string, tool-error>;
+  record vfs-upload-chunk-args {
+    desktop: option<string>,
+    upload-id: string,
+    offset: s64,
+    content-base64: string,
+  }
+  /// Append one bounded base64 chunk to a staged upload. Offsets are explicit; a retried chunk that matches already received bytes is acknowledged without rewriting. The model never receives or sends more than the declared chunk bound.
+  /// @mcp.tool vfs_upload_chunk
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function upload-chunk
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"upload_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"content_base64":{"type":"string","minLength":4,"maxLength":87384}},"required":["upload_id","offset","content_base64"]}
+  upload-chunk: func(args: vfs-upload-chunk-args) -> result<json-string, tool-error>;
+  record vfs-upload-status-args {
+    desktop: option<string>,
+    upload-id: string,
+  }
+  /// Read a staged upload's durable offset, declared size, chunk bound and expiry so a client can resume after interruption. Never returns artifact bytes or base64.
+  /// @mcp.tool vfs_upload_status
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function upload-status
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"upload_id":{"type":"string"}},"required":["upload_id"]}
+  upload-status: func(args: vfs-upload-status-args) -> result<json-string, tool-error>;
+  record vfs-upload-finalize-args {
+    desktop: option<string>,
+    upload-id: string,
+    expected-sha256: option<string>,
+  }
+  /// Atomically commit a complete staged upload through the existing VFS put/CAS path. Verifies exact byte size and SHA-256, refuses an existing path without overwrite, then verifies the VFS content id and size receipt. Retrying the same committed handle returns the same receipt.
+  /// @mcp.tool vfs_upload_finalize
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function upload-finalize
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"upload_id":{"type":"string"},"expected_sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"}},"required":["upload_id"]}
+  upload-finalize: func(args: vfs-upload-finalize-args) -> result<json-string, tool-error>;
+  record vfs-upload-abort-args {
+    desktop: option<string>,
+    upload-id: string,
+  }
+  /// Delete the private staging bytes for an uncommitted staged upload. A committed upload is reported and left intact; abort never deletes a VFS artifact.
+  /// @mcp.tool vfs_upload_abort
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function upload-abort
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"upload_id":{"type":"string"}},"required":["upload_id"]}
+  upload-abort: func(args: vfs-upload-abort-args) -> result<json-string, tool-error>;
+}
+
+interface media {
+  use types.{json-string, tool-error};
+  record media-recent-args {
+    limit: option<s64>,
+  }
+  /// List the Desktop's durable most-recently-used content ids (unnamed outputs recoverable without a transcript). Recency only; never deletes or pins.
+  /// @mcp.tool media_recent
+  /// @mcp.family vfs
+  /// @mcp.interface media
+  /// @mcp.function recent
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50}}}
+  recent: func(args: media-recent-args) -> result<json-string, tool-error>;
+  record media-stage-args {
+    desktop: option<string>,
+    cid: string,
+    path: option<string>,
+    content-base64: option<string>,
+    media-type: option<string>,
+    size: option<s64>,
+    producer: option<string>,
+    project: option<string>,
+    agent-id: option<string>,
+    session-id: option<string>,
+    source-cid: option<string>,
+  }
+  /// Stage a content id without requiring a caller path. Bytes, if supplied, are bounded and written once to the canonical staging path; otherwise the CID must already be authorized/retained. Records durable MRU and provenance; never creates a second registry.
+  /// @mcp.tool media_stage
+  /// @mcp.family vfs
+  /// @mcp.interface media
+  /// @mcp.function stage
+  /// @mcp.effect write
+  /// @mcp.scope mcp:dispatch
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"cid":{"type":"string"},"path":{"type":"string"},"content_base64":{"type":"string"},"media_type":{"type":"string"},"size":{"type":"integer","minimum":0},"producer":{"type":"string"},"project":{"type":"string"},"agent_id":{"type":"string"},"session_id":{"type":"string"},"source_cid":{"type":"string"}},"required":["cid"]}
+  stage: func(args: media-stage-args) -> result<json-string, tool-error>;
+  record media-pin-args {
+    cid: string,
+  }
+  /// Pin a content id so VFS garbage collection keeps it. Resolves through an authorized path first; a CID no authorized path references is refused.
+  /// @mcp.tool media_pin
+  /// @mcp.family vfs
+  /// @mcp.interface media
+  /// @mcp.function pin
+  /// @mcp.effect write
+  /// @mcp.scope mcp:dispatch
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"cid":{"type":"string"}},"required":["cid"]}
+  pin: func(args: media-pin-args) -> result<json-string, tool-error>;
+  record media-view-args {
+    view: string,
+    limit: option<s64>,
+    cursor: option<string>,
+    project: option<string>,
+    thread: option<string>,
+    scope: option<string>,
+  }
+  /// Virtual projections over authorized content: all (named+unnamed retained), unbound (no path binding), recent (MRU order), pinned. CID-based, lazily paginated, computed per call.
+  /// @mcp.tool media_view
+  /// @mcp.family vfs
+  /// @mcp.interface media
+  /// @mcp.function view
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"view":{"type":"string","enum":["all","unbound","recent","pinned"]},"limit":{"type":"integer","minimum":1,"maximum":100},"cursor":{"type":"string"},"project":{"type":"string"},"thread":{"type":"string"},"scope":{"type":"string","enum":["principal","shared"]}},"required":["view"]}
+  view: func(args: media-view-args) -> result<json-string, tool-error>;
+}
+
+interface docs {
+  use types.{json-string, tool-error};
+  record docs-list-args {
+    desktop: option<string>,
+  }
+  /// List canonical Docs objects from the existing docs-serve surface. Read-only; Desktop-scoped.
+  /// @mcp.tool docs_list
+  /// @mcp.family docs
+  /// @mcp.interface docs
+  /// @mcp.function list-op
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"docs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"}}}
+  list-op: func(args: docs-list-args) -> result<json-string, tool-error>;
+  record docs-read-args {
+    desktop: option<string>,
+    doc-id: string,
+  }
+  /// Read one canonical Docs document (blocks and embedded sheet references) from the existing GUI model. Read-only.
+  /// @mcp.tool docs_read
+  /// @mcp.family docs
+  /// @mcp.interface docs
+  /// @mcp.function read
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"docs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"doc_id":{"type":"string"}},"required":["doc_id"]}
+  read: func(args: docs-read-args) -> result<json-string, tool-error>;
+  record docs-create-sample-args {
+    desktop: option<string>,
+  }
+  /// Create a new canonical sample document with an embedded IronCalc sheet. Write; does not touch existing user documents.
+  /// @mcp.tool docs_create_sample
+  /// @mcp.family docs
+  /// @mcp.interface docs
+  /// @mcp.function create-sample
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"docs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"}}}
+  create-sample: func(args: docs-create-sample-args) -> result<json-string, tool-error>;
+  record docs-edit-blocks-args {
+    desktop: option<string>,
+    doc-id: string,
+    base-content-id: option<string>,
+    operations: list<string>,
+    idempotency-key: option<string>,
+  }
+  /// Typed block insert/replace/remove on one canonical Docs document, CAS-fenced by base_content_id and idempotency_key.
+  /// @mcp.tool docs_edit_blocks
+  /// @mcp.family docs
+  /// @mcp.interface docs
+  /// @mcp.function edit-blocks
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"docs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"doc_id":{"type":"string"},"base_content_id":{"type":"string"},"operations":{"type":"array","maxItems":50,"items":{"type":"object"}},"idempotency_key":{"type":"string"}},"required":["doc_id","operations"]}
+  edit-blocks: func(args: docs-edit-blocks-args) -> result<json-string, tool-error>;
+}
+
+interface sheets {
+  use types.{json-string, tool-error};
+  record sheets-read-args {
+    desktop: option<string>,
+    doc-id: string,
+    sheet-ref: string,
+  }
+  /// Read one canonical workbook embedded in a Docs document, including current formulas and IronCalc-evaluated values.
+  /// @mcp.tool sheets_read
+  /// @mcp.family docs
+  /// @mcp.interface sheets
+  /// @mcp.function read
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"sheets","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"doc_id":{"type":"string"},"sheet_ref":{"type":"string"}},"required":["doc_id","sheet_ref"]}
+  read: func(args: sheets-read-args) -> result<json-string, tool-error>;
+  record sheets-edit-cells-args {
+    desktop: option<string>,
+    doc-id: string,
+    sheet-ref: string,
+    base-content-id: option<string>,
+    operations: list<string>,
+    idempotency-key: option<string>,
+  }
+  /// Typed cell/range edits on one canonical IronCalc workbook, CAS-fenced by sheet content id and idempotency_key. Returns recalculated values.
+  /// @mcp.tool sheets_edit_cells
+  /// @mcp.family docs
+  /// @mcp.interface sheets
+  /// @mcp.function edit-cells
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"sheets","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"doc_id":{"type":"string"},"sheet_ref":{"type":"string"},"base_content_id":{"type":"string"},"operations":{"type":"array","maxItems":100,"items":{"type":"object"}},"idempotency_key":{"type":"string"}},"required":["doc_id","sheet_ref","operations"]}
+  edit-cells: func(args: sheets-edit-cells-args) -> result<json-string, tool-error>;
+}
+
+interface providers {
+  use types.{json-string, tool-error};
+  /// List deployment-declared capability providers this authenticated principal may use. Credential material and credential references are never returned.
+  /// @mcp.tool providers_list
+  /// @mcp.family providers
+  /// @mcp.interface providers
+  /// @mcp.function list-op
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"providers","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{}}
+  list-op: func() -> result<json-string, tool-error>;
+  record providers-inspect-args {
+    provider-id: string,
+  }
+  /// Inspect one deployment-declared provider operation catalog for this principal. No credential material is returned.
+  /// @mcp.tool providers_inspect
+  /// @mcp.family providers
+  /// @mcp.interface providers
+  /// @mcp.function inspect
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"providers","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"provider_id":{"type":"string"}},"required":["provider_id"]}
+  inspect: func(args: providers-inspect-args) -> result<json-string, tool-error>;
+  record providers-invoke-args {
+    provider-id: string,
+    operation: string,
+    arguments: option<string>,
+  }
+  /// Invoke one declared provider operation through its installed Loam/Spore package, with the caller's short-lived Geode credential. Fails closed on provider, tenant, operation, or credential mismatch.
+  /// @mcp.tool providers_invoke
+  /// @mcp.family providers
+  /// @mcp.interface providers
+  /// @mcp.function invoke
+  /// @mcp.effect write
+  /// @mcp.scope mcp:dispatch
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"providers","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"provider_id":{"type":"string"},"operation":{"type":"string"},"arguments":{"type":"object"}},"required":["provider_id","operation"]}
+  invoke: func(args: providers-invoke-args) -> result<json-string, tool-error>;
+}
+
+interface desktops {
+  use types.{json-string, tool-error};
+  /// List the Desktops this principal is authorized to use, with each Desktop's records book and whether it is deployed. Read-only discovery; no migration.
+  /// @mcp.tool desktops_list
+  /// @mcp.family desktops
+  /// @mcp.interface desktops
+  /// @mcp.function list-op
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"desktops","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{}}
+  list-op: func() -> result<json-string, tool-error>;
+  record desktops-select-args {
+    desktop: string,
+  }
+  /// Choose the session default Desktop for this principal. Every task/VFS tool can still pass an explicit desktop; a client-supplied name alone is never authority.
+  /// @mcp.tool desktops_select
+  /// @mcp.family desktops
+  /// @mcp.interface desktops
+  /// @mcp.function select
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"desktops","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"}},"required":["desktop"]}
+  select: func(args: desktops-select-args) -> result<json-string, tool-error>;
+}
+
+interface journals {
+  use types.{json-string, tool-error};
+  /// List Journals notebooks in the authorized FPL Desktop. Read-only.
+  /// @mcp.tool journals_list
+  /// @mcp.family journals
+  /// @mcp.interface journals
+  /// @mcp.function list-op
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"journals","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{}}
+  list-op: func() -> result<json-string, tool-error>;
+  record journals-read-args {
+    path: string,
+  }
+  /// Read typed Journal cells with stable ids and revision.
+  /// @mcp.tool journals_read
+  /// @mcp.family journals
+  /// @mcp.interface journals
+  /// @mcp.function read
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"journals","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"}},"required":["path"]}
+  read: func(args: journals-read-args) -> result<json-string, tool-error>;
+  record journals-open-args {
+    path: string,
+  }
+  /// Read a Journal and return its stable authenticated open URL.
+  /// @mcp.tool journals_open
+  /// @mcp.family journals
+  /// @mcp.interface journals
+  /// @mcp.function open
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"journals","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"}},"required":["path"]}
+  open: func(args: journals-open-args) -> result<json-string, tool-error>;
+  record journals-create-args {
+    path: string,
+    cells: list<string>,
+  }
+  /// Create a Journal from typed markdown/Soil cells. This does not execute content.
+  /// @mcp.tool journals_create
+  /// @mcp.family journals
+  /// @mcp.interface journals
+  /// @mcp.function create
+  /// @mcp.effect write
+  /// @mcp.scope mcp:dispatch
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"journals","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"},"cells":{"type":"array"}},"required":["path","cells"]}
+  create: func(args: journals-create-args) -> result<json-string, tool-error>;
+  record journals-edit-args {
+    path: string,
+    revision: string,
+    cell-id: string,
+    source: string,
+  }
+  /// Edit one cell by id with revision CAS. This does not execute content.
+  /// @mcp.tool journals_edit
+  /// @mcp.family journals
+  /// @mcp.interface journals
+  /// @mcp.function edit
+  /// @mcp.effect write
+  /// @mcp.scope mcp:dispatch
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"journals","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"},"revision":{"type":"string"},"cell_id":{"type":"string"},"source":{"type":"string"}},"required":["path","revision","cell_id","source"]}
+  edit: func(args: journals-edit-args) -> result<json-string, tool-error>;
+  record journals-callables-args {
+    limit: option<s64>,
+    prefix: option<string>,
+  }
+  /// List saved callable Journal declarations and their generated input schemas.
+  /// @mcp.tool journals_callables
+  /// @mcp.family journals
+  /// @mcp.interface journals
+  /// @mcp.function callables
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"journals","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":0,"maximum":200},"prefix":{"type":"string"}}}
+  callables: func(args: journals-callables-args) -> result<json-string, tool-error>;
+  record journals-schema-args {
+    path: string,
+  }
+  /// Inspect one saved Journal declaration: typed input/output schema and revision.
+  /// @mcp.tool journals_schema
+  /// @mcp.family journals
+  /// @mcp.interface journals
+  /// @mcp.function schema
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"journals","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"}},"required":["path"]}
+  schema: func(args: journals-schema-args) -> result<json-string, tool-error>;
+  record journals-run-args {
+    path: string,
+    revision: string,
+    parameters: string,
+    context: option<string>,
+    /// Return a cancellable run handle immediately instead of waiting
+    async-arg: option<bool>,
+  }
+  /// Invoke a saved callable revision with validated parameters and explicit context. Sync returns the result; async:true returns a cancellable run handle polled with journals_result and cancelled with journals_cancel.
+  /// @mcp.tool journals_run
+  /// @mcp.family journals
+  /// @mcp.interface journals
+  /// @mcp.function run
+  /// @mcp.effect write
+  /// @mcp.scope mcp:dispatch
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"journals","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"},"revision":{"type":"string"},"parameters":{"type":"object"},"context":{"type":"object"},"async":{"type":"boolean","description":"Return a cancellable run handle immediately instead of waiting"}},"required":["path","revision","parameters"]}
+  run: func(args: journals-run-args) -> result<json-string, tool-error>;
+  record journals-result-args {
+    run-id: string,
+  }
+  /// Read a run owned by the caller: status, structured result and private artifact refs.
+  /// @mcp.tool journals_result
+  /// @mcp.family journals
+  /// @mcp.interface journals
+  /// @mcp.function result-op
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"journals","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"run_id":{"type":"string"}},"required":["run_id"]}
+  result-op: func(args: journals-result-args) -> result<json-string, tool-error>;
+  record journals-cancel-args {
+    run-id: string,
+  }
+  /// Request cancellation of a run owned by the caller. Returns the durable run status; cancellation of a completed run is a no-op.
+  /// @mcp.tool journals_cancel
+  /// @mcp.family journals
+  /// @mcp.interface journals
+  /// @mcp.function cancel
+  /// @mcp.effect sensitive
+  /// @mcp.scope mcp:tasks:sensitive
+  /// @mcp.sensitive true
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"journals","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"run_id":{"type":"string"}},"required":["run_id"]}
+  cancel: func(args: journals-cancel-args) -> result<json-string, tool-error>;
+}
+
+world mcp-tools {
+  export types;
+  export tasks;
+  export agents;
+  export vfs;
+  export media;
+  export docs;
+  export sheets;
+  export providers;
+  export desktops;
+  export journals;
+}

@@ -130,6 +130,19 @@ class Runtime:
         )
         threading.Thread(target=self._drain_err, daemon=True).start()
         time.sleep(0.05)
+        self._load_wit_adapter()
+
+    def _load_wit_adapter(self):
+        path = os.environ.get(
+            "LOAM_IMAGE_WIT_SOIL",
+            str(pathlib.Path(__file__).with_name("wit-projection.soil")),
+        )
+        if not os.path.exists(path):
+            return
+        result, err = self._command('(load "%s")' % path, 30.0)
+        if err:
+            raise RuntimeError("load WIT projection adapter %s: %s" % (path, err))
+        self.loaded[path] = pathlib.Path(path).read_text()
 
     def _drain_err(self):
         for line in self.proc.stderr:

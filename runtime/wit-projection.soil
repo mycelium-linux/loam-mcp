@@ -1,0 +1,1311 @@
+; SPDX-License-Identifier: MIT OR Apache-2.0
+; WIT family projection adapters hosted in the persistent Loam/Soil image.
+;
+; The gateway owns transport, auth admission (through the existing connector
+; tool catalog), body limits and concurrency. This Soil image owns the family
+; read projections over the existing VFS/records/CLI services. Mutating tool
+; families remain proxied until idempotency/sensitive write gates are ported.
+
+;;; ---------------------------------------------------------------------------
+;;; small helpers
+
+(defun w/prefix? (text prefix)
+  (let ((needle (string-chars prefix)))
+    (if (= (length needle) 0)
+        #t
+        (let ((chars (string-chars text)))
+          (if (< (length chars) (length needle))
+              #f
+              (= (string-join (take (length needle) chars) "") prefix))))))
+
+(defun w/suffix? (text suffix)
+  (let ((needle (string-chars suffix)))
+    (if (= (length needle) 0)
+        #t
+        (let ((chars (string-chars text)))
+          (if (< (length chars) (length needle))
+              #f
+              (= (string-join (drop (- (length chars) (length needle)) chars) "") suffix))))))
+
+(defun w/join (sep xs)
+  (cond
+    ((nil? xs) "")
+    ((nil? (rest xs)) (str (first xs)))
+    (else (str (first xs) sep (w/join sep (rest xs))))))
+
+(defun w/remove-comment (line)
+  (let ((parts (string-split line "#")))
+    (if (nil? parts) "" (first parts))))
+
+(defun w/trim (text)
+  (if (nil? text) "" (string-trim (str text))))
+
+(defun w/sh-quote (text)
+  (str "'" (string-replace (str text) "'" "'\\''") "'"))
+
+(defun w/exec (command)
+  (let ((r (host-call "session" "exec" (list command nil 60000))))
+    (if (ok? r)
+        (let ((v (value r)))
+          (list
+            (list :ok (= (field v :status) 0))
+            (list :stdout (str (field v :stdout)))
+            (list :stderr (str (field v :stderr)))
+            (list :status (field v :status))))
+        (list (list :ok #f) (list :stdout "") (list :stderr "host-call failed") (list :status -1)))))
+
+(defun w/read-file (path)
+  (let ((r (w/exec (str "cat -- " (w/sh-quote path) " 2>/dev/null"))))
+    (if (field r :ok) (field r :stdout) nil)))
+
+(defun w/json-or-nil (text)
+  (if (or (nil? text) (= (w/trim text) ""))
+      nil
+      (let ((r (try-eval (list 'json-decode text))))
+        (if (ok? r) (value r) nil))))
+
+(defun w/key-string (key)
+  (let ((s (str key)))
+    (if (w/prefix? s ":")
+        (string-join (drop 1 (string-chars s)) "")
+        s)))
+
+(defun w/lookup (obj key)
+  (if (nil? obj)
+      nil
+      (let ((pair (first obj)))
+        (if (nil? pair)
+            nil
+            (if (= (w/key-string (first pair)) key)
+                (nth 1 pair)
+                (w/lookup (rest obj) key))))))
+
+(defun w/err (code message data kind retryable)
+  (list
+    (list :__mcp_error
+      (list
+        (list :code code)
+        (list :message message)
+        (list :data data)
+        (list :kind kind)
+        (list :retryable retryable)))))
+
+(defun w/not-found (message data)
+  (w/err -32005 message data "not_found" #f))
+
+(defun w/invalid (message data)
+  (w/err -32602 message data "invalid" #f))
+
+(defun w/denied (message data)
+  (w/err -32003 message data "authorization" #f))
+
+(defun w/unavailable (message data)
+  (w/err -32004 message data "unavailable" #f))
+
+(defun w/env (ctx key default)
+  (let ((value (field (field ctx :env) key)))
+    (if (nil? value) default value)))
+
+(defun w/header (ctx key)
+  (let ((value (field (field ctx :headers) key)))
+    (if (nil? value) "" (str value))))
+
+(defun w/principal (ctx)
+  (str (field ctx :principal)))
+
+;;; ---------------------------------------------------------------------------
+;;; Desktop registry resolution (same desktop files/principal policy as connector)
+
+(defun w/split-equal (text)
+  (let ((parts (string-split text "=")))
+    (if (nil? parts)
+        (list "" "")
+        (list (string-trim (first parts))
+              (string-trim (w/join "=" (rest parts)))))))
+
+(defun w/unquote (text)
+  (let ((t (string-trim text)))
+    (if (and (>= (length (string-chars t)) 2)
+             (w/prefix? t "\"")
+             (w/suffix? t "\""))
+        (string-replace (string-join (take (- (length (string-chars t)) 2)
+                                           (drop 1 (string-chars t))) "")
+                        "\\\"" "\"")
+        t)))
+
+(defun w/toml-parse-into (lines state section)
+  ; state: (:id str :name str :root str :mount str :book str :projects list)
+  (if (nil? lines)
+      state
+      (let ((line (w/trim (w/remove-comment (first lines)))))
+        (cond
+          ((= line "") (w/toml-parse-into (rest lines) state section))
+          ((= line "[[project]]")
+           (w/toml-parse-into (rest lines)
+             (assoc :projects (append (field state :projects) (list "")) state)
+             :project))
+          ((w/prefix? line "[")
+           (w/toml-parse-into (rest lines) state :other))
+          (else
+           (let ((parts (w/split-equal line)))
+             (let ((key (first parts)) (raw (w/trim (nth 1 parts))))
+               (cond
+                 ((= section :project)
+                  (if (= key "path")
+                      (let ((vals (field state :projects))
+                            (count (length vals)))
+                        (w/toml-parse-into (rest lines)
+                          (assoc :projects
+                            (append (take (- count 1) vals)
+                                    (list (w/unquote raw))) state)
+                          section))
+                      (w/toml-parse-into (rest lines) state section)))
+                 ((= key "id") (w/toml-parse-into (rest lines) (assoc :id (w/unquote raw) state) section))
+                 ((= key "name") (w/toml-parse-into (rest lines) (assoc :name (w/unquote raw) state) section))
+                 ((= key "root") (w/toml-parse-into (rest lines) (assoc :root (w/unquote raw) state) section))
+                 ((= key "mount") (w/toml-parse-into (rest lines) (assoc :mount (w/unquote raw) state) section))
+                 ((= key "marbles_book") (w/toml-parse-into (rest lines) (assoc :book (w/unquote raw) state) section))
+                 (else (w/toml-parse-into (rest lines) state section))))))))))
+
+(defun w/toml-parse (text)
+  (w/toml-parse-into (string-split text "\n")
+    (list
+      (list :id "")
+      (list :name "")
+      (list :root "")
+      (list :mount nil)
+      (list :book nil)
+      (list :projects (list)))
+    :top))
+
+(defun w/append (xs item)
+  (append xs (list item)))
+
+(defun w/expand-home (env value)
+  (if (and (not (nil? value)) (w/prefix? (str value) "~/"))
+      (str (field env :home) "/" (string-join (drop 2 (string-chars (str value))) ""))
+      value))
+
+(defun w/non-empty (x) (not (= x "")))
+
+(defun w/seq (xs)
+  (if (nil? xs) nil (if (= (length xs) 0) nil xs)))
+
+(defun w/vec (xs)
+  (if (nil? xs) (list) xs))
+
+(defun w/count (xs)
+  (if (nil? xs) 0 (length xs)))
+
+(defun w/desktops-dir (env)
+  (let ((value (field env :desktops_dir)))
+    (if (or (nil? value) (= value ""))
+        (str (field env :home) "/.config/fungos/desktops")
+        value)))
+
+(defun w/state-dir (env)
+  (let ((value (field env :state_dir)))
+    (if (or (nil? value) (= value ""))
+        (str (field env :home) "/.local/share/mycelium/mcp")
+        value)))
+
+(defun w/list-toml (env)
+  (let ((dir (w/desktops-dir env))
+        (r (w/exec (str "find " (w/sh-quote dir) " -maxdepth 1 -type f -name '*.toml' -printf '%f\n' 2>/dev/null | LC_ALL=C sort"))))
+    (if (field r :ok)
+        (filter 'w/non-empty (string-split (w/trim (field r :stdout)) "\n"))
+        nil)))
+
+(defun w/load-desktop (env dir name)
+  (let ((path (str dir "/" name)))
+    (let ((cfg (w/toml-parse (w/read-file path))))
+      (let ((stem (string-join (take (- (length (string-chars name)) 5) (string-chars name)) "")))
+        (let ((id (if (= (w/trim (field cfg :id)) "") stem (field cfg :id))))
+          (list
+            (list :id id)
+            (list :name (if (= (w/trim (field cfg :name)) "") id (field cfg :name)))
+            (list :root (w/expand-home env (field cfg :root)))
+            (list :mount (w/expand-home env (field cfg :mount)))
+            (list :projects (if (nil? (field cfg :projects)) nil (field cfg :projects)))
+            (list :book (field cfg :book))
+            (list :source path)))))))
+
+(defun w/load-desktop-env (name env)
+  (w/load-desktop env (w/desktops-dir env) name))
+
+(defun w/desktop-configs (env)
+  (map-with 'w/load-desktop-env env (w/list-toml env)))
+
+(defun w/policy-entry (ctx)
+  (let ((raw (w/env ctx :principals "{}")))
+    (let ((policy (w/json-or-nil raw)))
+      (if (nil? policy) nil (w/lookup policy (w/principal ctx))))))
+
+(defun w/desktop-ids (ctx)
+  (let ((entry (w/policy-entry ctx)))
+    (cond
+      ((not (nil? entry))
+       (let ((d (field entry :desktops)))
+         (cond
+           ((nil? d) "*")
+           ((= d "*") "*")
+           ((nil? d) "*")
+           (else d))))
+      ((or (= (w/principal ctx) "local") (= (w/principal ctx) (w/env ctx :default_principal "local"))) "*")
+      (else nil))))
+
+(defun w/item-eq-id (item id) (= item id))
+
+(defun w/desktop-allowed? (ctx id)
+  (let ((allowed (w/desktop-ids ctx)))
+    (if (= allowed "*")
+        #t
+        (if (nil? allowed)
+            #f
+            (> (w/count (filter-with 'w/item-eq-id id (w/seq allowed))) 0)))))
+
+(defun w/desktop-allowed-ctx (desktop ctx)
+  (w/desktop-allowed? ctx (field desktop :id)))
+
+(defun w/desktop-id (d) (field d :id))
+
+(defun w/state (env)
+  (let ((path (str (w/state-dir env) "/state.json")))
+    (w/json-or-nil (w/read-file path))))
+
+(defun w/stored-default (ctx)
+  (let ((state (w/state (field ctx :env))))
+    (if (nil? state)
+        nil
+        (let ((defaults (field state :desktopDefaults)))
+          (if (nil? defaults) nil (w/lookup defaults (w/principal ctx)))))))
+
+(defun w/default-desktop (ctx)
+  (let ((stored (w/stored-default ctx)))
+    (let ((entry (w/policy-entry ctx)))
+      (cond
+        ((and (not (nil? stored)) (not (= stored ""))) stored)
+        ((and (not (nil? entry)) (not (nil? (field entry :default_desktop)))) (field entry :default_desktop))
+        ((not (nil? (w/env ctx :default_desktop nil))) (w/env ctx :default_desktop nil))
+        (else nil)))))
+
+(defun w/desktop-match-id (desktop id)
+  (= (field desktop :id) id))
+
+(defun w/find-desktop (configs id)
+  (first (filter-with 'w/desktop-match-id id configs)))
+
+(defun w/resolve-desktop (ctx args)
+  (let ((env (field ctx :env)))
+    (let ((configs (w/desktop-configs env)))
+      (let ((requested (w/trim (if (not (nil? (field args :desktop)))
+                                 (field args :desktop)
+                                 (if (not (nil? (field args :desktop_id))) (field args :desktop_id) "")))))
+        (let ((id (if (not (= requested "")) requested (w/default-desktop ctx))))
+          (cond
+            ((nil? id)
+             (w/unavailable "Desktop selection is required; no authorized default Desktop"
+               (list (list :principal (w/principal ctx))
+                     (list :allowed_desktops (w/desktop-ids ctx))
+                     (list :note "Pass desktop explicitly. This connector does not fall back to Personal for an authenticated principal."))))
+            ((not (w/desktop-allowed? ctx id))
+             (w/denied "Desktop is outside the authorized scope"
+               (list (list :desktop id)
+                     (list :principal (w/principal ctx))
+                     (list :allowed_desktops (w/desktop-ids ctx)))))
+            (else
+             (let ((desktop (w/find-desktop configs id)))
+               (if (nil? desktop)
+                   (w/invalid "unknown Desktop"
+                     (list (list :desktop id)
+                           (list :known (w/vec (map 'w/desktop-id configs)))))
+                   desktop)))))))))
+
+(defun w/desktop-view (desktop ctx)
+  (let ((book (field desktop :book)))
+    (let ((available (not (nil? book))))
+      (list
+        (list :id (field desktop :id))
+        (list :name (field desktop :name))
+        (list :root (field desktop :root))
+        (list :mount (field desktop :mount))
+        (list :projects (w/vec (field desktop :projects)))
+        (list :book book)
+        (list :available available)
+        (list :proposed_book
+          (if available nil (str (field desktop :id) "/"
+            (let ((p (w/principal ctx)))
+              (if (string-contains? p "@")
+                  (first (string-split p "@"))
+                  "avery"))
+            "/marbles")))
+        (list :source (field desktop :source))))))
+
+(defun w/keep-allowed (ctx configs)
+  (filter-with 'w/desktop-allowed-ctx ctx configs))
+
+;;; ---------------------------------------------------------------------------
+;;; desktops family
+
+(defun w/desktop-view-ctx (desktop ctx)
+  (w/desktop-view desktop ctx))
+
+(defun w/desktops-list (ctx args)
+  (let ((configs (w/keep-allowed ctx (w/desktop-configs (field ctx :env)))))
+    (list
+      (list :provider "desktops")
+      (list :desktops (w/vec (map-with 'w/desktop-view-ctx ctx configs)))
+      (list :default_desktop (w/default-desktop ctx))
+      (list :scope
+        (list
+          (list :kind "desktops")
+          (list :principal (w/principal ctx))
+          (list :authorized_desktops (w/desktop-ids ctx))
+          (list :note "Each Desktop names its own records book. A Desktop with book=null has no Marbles book yet; this is read-only discovery, not migration."))))))
+
+;;; ---------------------------------------------------------------------------
+;;; VFS read family
+
+(defun w/seg-dotdot? (p) (= p ".."))
+
+(defun w/safe-path (value)
+  (let ((raw (w/trim (if (nil? value) "" (str value)))))
+    (cond
+      ((= raw "") (w/invalid "path is required" nil))
+      ((w/prefix? raw "/")
+       (w/denied "path must be relative and inside the Desktop" (list (list :path raw))))
+      (else
+       (let ((slash (string-replace raw "\\" "/")))
+         (let ((normalized (if (w/prefix? slash "./")
+                               (string-join (drop 2 (string-chars slash)) "")
+                               slash)))
+           (let ((parts (string-split normalized "/")))
+             (if (or (= normalized "..")
+                     (w/prefix? normalized "../")
+                     (string-contains? normalized "/../")
+                     (> (w/count (filter 'w/seg-dotdot? parts)) 0))
+                 (w/denied "path traversal is not allowed" (list (list :path raw)))
+                 normalized))))))))
+
+(defun w/vfs-error? (value)
+  (not (nil? (field value :__mcp_error))))
+
+(defun w/vfs-root (desktop)
+  (let ((root (field desktop :root)))
+    (if (or (nil? root) (= root ""))
+        (w/unavailable "Desktop has no VFS root" (list (list :desktop (field desktop :id))))
+        (let ((check (w/exec (str "test -d " (w/sh-quote root)))))
+          (if (field check :ok)
+              root
+              (w/unavailable "Desktop VFS root is not available"
+                (list (list :desktop (field desktop :id)) (list :root root))))))))
+
+(defun w/vfs-base (desktop)
+  (let ((bin (str (field desktop :_vfs_bin))))
+    bin))
+
+(defun w/vfs-run (ctx desktop argv)
+  (let ((bin (w/env ctx :vfs_bin "fungos-vfs")))
+    (w/exec (str (w/sh-quote bin) " --root " (w/sh-quote (field desktop :root)) " " argv))))
+
+(defun w/vfs-ref-entry (entry desktop)
+  (cons (list :vfs_ref (str "vfs://" (field desktop :id) "/" (field entry :path)))
+    (cons (list :desktop (field desktop :id)) entry)))
+
+(defun w/vfs-ref-entries (entries desktop)
+  (map-with 'w/vfs-ref-entry desktop entries))
+
+(defun w/to-number (value default)
+  (if (or (nil? value) (= value ""))
+      default
+      (let ((r (try-eval (list 'json-decode (str value)))))
+        (if (ok? r) (value r) default))))
+
+(defun w/max (a b) (if (> a b) a b))
+(defun w/min (a b) (if (< a b) a b))
+
+(defun w/vfs-list (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/vfs-error? desktop)
+        desktop
+        (let ((root (w/vfs-root desktop)))
+          (if (w/vfs-error? root)
+              root
+              (let ((desktop (assoc :root root desktop)))
+                (let ((prefix (if (or (nil? (field args :prefix)) (= (field args :prefix) ""))
+                                  ""
+                                  (w/safe-path (field args :prefix)))))
+                  (if (w/vfs-error? prefix)
+                      prefix
+                      (let ((limit (w/max 1 (w/min (w/to-number (field args :limit) 100) 500)))
+                            (offset (w/max 0 (w/to-number (field args :cursor) 0))))
+                        (let ((r (w/vfs-run ctx desktop
+                                    (str "ls " (w/sh-quote prefix) " --json"))))
+                          (if (not (field r :ok))
+                              (w/unavailable "VFS list failed"
+                                (list (list :desktop (field desktop :id))
+                                      (list :detail (w/tail (field r :stderr) 500))))
+                              (let ((all (w/seq (w/json-or-nil (field r :stdout)))))
+                                (let ((filtered
+                                        (if (= prefix "")
+                                            all
+                                            (filter-with 'w/entry-under-prefix prefix all))))
+                                  (let ((total (w/count filtered)))
+                                    (let ((page (w/vfs-ref-entries
+                                                  (w/seq (take limit (drop offset filtered)))
+                                                  desktop)))
+                                      (list
+                                        (list :provider "vfs")
+                                        (list :desktop (field desktop :id))
+                                        (list :prefix prefix)
+                                        (list :entries (w/vec page))
+                                        (list :total total)
+                                        (list :cursor (list (list :offset offset) (list :limit limit)))
+                                        (list :next_cursor
+                                          (if (> total (+ offset limit))
+                                              (str (+ offset limit)) nil))
+                                        (list :truncated (> total (+ offset limit)))))))))))))))))))
+
+(defun w/entry-under-prefix (entry prefix)
+  (let ((p (str (field entry :path)))
+        (base (string-replace prefix "/" "")))
+    (or (= p prefix)
+        (w/prefix? p (str base "/")))))
+
+(defun w/tail (text n)
+  (let ((chars (string-chars (str text))))
+    (if (> (length chars) n)
+        (string-join (drop (- (length chars) n) chars) "")
+        (str text))))
+
+(defun w/vfs-stat-value (ctx desktop path)
+  (let ((r (w/vfs-run ctx desktop (str "stat " (w/sh-quote path) " --json"))))
+    (if (field r :ok)
+        (let ((v (w/json-or-nil (field r :stdout))))
+          (list (list :found #t) (list :value v)))
+        (let ((text (str (field r :stderr) (field r :stdout))))
+          (if (or (string-contains? text "not found")
+                  (string-contains? text "no such")
+                  (string-contains? text "missing"))
+              (list (list :found #f) (list :value nil))
+              (list (list :found #f)
+                    (list :problem (w/unavailable "VFS stat failed"
+                      (list (list :desktop (field desktop :id))
+                            (list :path path)
+                            (list :detail (w/tail text 500)))))))))))
+
+(defun w/vfs-stat (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/vfs-error? desktop)
+        desktop
+        (let ((root (w/vfs-root desktop)))
+          (if (w/vfs-error? root)
+              root
+              (let ((desktop (assoc :root root desktop)))
+                (let ((path (w/safe-path (field args :path))))
+                  (if (w/vfs-error? path)
+                      path
+                      (let ((res (w/vfs-stat-value ctx desktop path)))
+                        (if (not (nil? (field res :problem)))
+                            (field res :problem)
+                            (if (not (field res :found))
+                                (w/not-found "VFS path not found"
+                                  (list (list :desktop (field desktop :id)) (list :path path)))
+                                (let ((v (field res :value)))
+                                  (list
+                                    (list :provider "vfs")
+                                    (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
+                                    (list :desktop (field desktop :id))
+                                    (list :path path)
+                                    (list :content_id (field v :content_id))
+                                    (list :stat v))))))))))))))
+
+(defun w/last-segment (text)
+  (let ((parts (string-split text "/")))
+    (if (nil? parts) text (last-of parts))))
+
+(defun w/media-text? (mime)
+  (or (w/prefix? mime "text/")
+      (string-contains? mime "json")
+      (string-contains? mime "xml")
+      (string-contains? mime "yaml")
+      (string-contains? mime "markdown")))
+
+(defun w/media-image? (mime)
+  (or (w/prefix? mime "image/png")
+      (w/prefix? mime "image/jpeg")
+      (w/prefix? mime "image/jpg")
+      (w/prefix? mime "image/gif")
+      (w/prefix? mime "image/webp")))
+
+(defun w/mime-base? (mime)
+  (or (w/media-image? mime)
+      (w/prefix? mime "video/")
+      (w/prefix? mime "audio/")
+      (w/prefix? mime "application/octet-stream")))
+
+(defun w/cid-valid? (cid)
+  (and (= (length (string-chars cid)) 71)
+       (w/prefix? cid "blake3:")))
+
+(defun w/entry-cid? (entry cid)
+  (= (str (field entry :content_id)) cid))
+
+(defun w/resolve-cid-path (ctx desktop cid)
+  (let ((r (w/vfs-run ctx desktop (str "ls '' --json"))))
+    (if (not (field r :ok))
+        (w/unavailable "VFS listing failed"
+          (list (list :desktop (field desktop :id))
+                (list :detail (w/tail (str (field r :stderr) (field r :stdout)) 400))))
+        (let ((entries (w/seq (w/json-or-nil (field r :stdout)))))
+          (let ((match (first (filter-with 'w/entry-cid? cid entries))))
+            (if (nil? match)
+                (w/not-found "no authorized path in this Desktop references that content id"
+                  (list (list :desktop (field desktop :id)) (list :cid cid)))
+                match))))))
+
+(defun w/vfs-read-slice (ctx desktop path offset count)
+  (let ((bin (w/env ctx :vfs_bin "fungos-vfs"))
+        (root (field desktop :root)))
+    (w/exec
+      (str "tmp=$(mktemp) && trap 'rm -f \"$tmp\"' EXIT; "
+           (w/sh-quote bin) " --root " (w/sh-quote root)
+           " get " (w/sh-quote path) " --output \"$tmp\" >/dev/null 2>&1 || exit 44; "
+           "dd if=\"$tmp\" bs=1 skip=" (str offset) " count=" (str count)
+           " 2>/dev/null"))))
+
+(defun w/vfs-read-base64 (ctx desktop path)
+  (let ((bin (w/env ctx :vfs_bin "fungos-vfs"))
+        (root (field desktop :root)))
+    (w/exec
+      (str "tmp=$(mktemp) && trap 'rm -f \"$tmp\"' EXIT; "
+           (w/sh-quote bin) " --root " (w/sh-quote root)
+           " get " (w/sh-quote path) " --output \"$tmp\" >/dev/null 2>&1 || exit 44; "
+           "base64 -w0 \"$tmp\"; printf '\n'; sha256sum \"$tmp\" | cut -d' ' -f1"))))
+
+(defun w/guess-mime (path)
+  (let ((ext (last-of (string-split path "."))))
+    (cond
+      ((= ext "png") "image/png")
+      ((= ext "jpg") "image/jpeg")
+      ((= ext "jpeg") "image/jpeg")
+      ((= ext "gif") "image/gif")
+      ((= ext "webp") "image/webp")
+      ((= ext "mp4") "video/mp4")
+      ((= ext "webm") "video/webm")
+      ((= ext "mov") "video/quicktime")
+      ((= ext "md") "text/markdown")
+      ((= ext "txt") "text/plain")
+      ((= ext "json") "application/json")
+      ((= ext "yaml") "application/yaml")
+      ((= ext "yml") "application/yaml")
+      ((= ext "pdf") "application/pdf")
+      ((= ext "zip") "application/zip")
+      ((= ext "tar") "application/x-tar")
+      ((= ext "gz") "application/gzip")
+      (else "application/octet-stream"))))
+
+(defun w/vfs-read (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/vfs-error? desktop)
+        desktop
+        (let ((root (w/vfs-root desktop)))
+          (if (w/vfs-error? root)
+              root
+              (let ((desktop (assoc :root root desktop)))
+                (let ((path0
+                        (if (or (nil? (field args :path)) (= (field args :path) ""))
+                            (if (not (nil? (field args :cid)))
+                                (let ((cid (str (field args :cid))))
+                                  (if (not (w/cid-valid? cid))
+                                      (w/invalid "cid must be blake3:<64 hex>"
+                                        (list (list :cid (w/head cid 20))))
+                                      (let ((entry (w/resolve-cid-path ctx desktop cid)))
+                                        (if (w/vfs-error? entry)
+                                            entry
+                                            (w/safe-path (field entry :path))))))
+                                (w/invalid "path or cid is required" nil))
+                            (w/safe-path (field args :path)))))
+                  (if (w/vfs-error? path0)
+                      path0
+                      (let ((res (w/vfs-stat-value ctx desktop path0)))
+                        (if (not (nil? (field res :problem)))
+                            (field res :problem)
+                            (if (not (field res :found))
+                                (w/not-found "VFS path not found"
+                                  (list (list :desktop (field desktop :id)) (list :path path0)))
+                                (let ((stat (field res :value)))
+                                  (let ((size (w/to-number (field stat :size) 0)))
+                                    (if (> size 1048576)
+                                        (let ((mime (if (nil? (field stat :media_type))
+                                                        (w/guess-mime path0)
+                                                        (str (field stat :media_type)))))
+                                          (list
+                                            (list :provider "vfs")
+                                            (list :vfs_ref (str "vfs://" (field desktop :id) "/" path0))
+                                            (list :desktop (field desktop :id))
+                                            (list :path path0)
+                                            (list :content_id (field stat :content_id))
+                                            (list :stat stat)
+                                            (list :too_large #t)
+                                            (list :limit 1048576)
+                                            (list :media_type mime)
+                                            (list :delivered_as "resource_link")
+                                            (list :hint "Exceeds the inline read bound; fetch through the authorized VFS transfer path.")
+                                            (list :__content
+                                              (list
+                                                (list
+                                                  (list :type "resource_link")
+                                                  (list :uri (str "vfs://" (field desktop :id) "/" path0))
+                                                  (list :name (w/last-segment path0))
+                                                  (list :mimeType mime)
+                                                  (list :size size))))))
+                                        (let ((offset (w/max 0 (w/to-number (field args :offset) 0))))
+                                          (let ((limit0 (if (nil? (field args :limit))
+                                                            1073741824
+                                                            (w/max 0 (w/to-number (field args :limit) 0)))))
+                                            (let ((avail (w/max 0 (- size offset))))
+                                              (let ((slice-len (w/min avail (w/min limit0 1048576))))
+                                                (let ((mime (if (nil? (field stat :media_type))
+                                                                (w/guess-mime path0)
+                                                                (str (field stat :media_type)))))
+                                                  (let ((textlike (or (w/media-text? mime)
+                                                                      (and (not (w/mime-base? mime))))))
+                                                    (if textlike
+                                                        (let ((r (w/vfs-read-slice ctx desktop path0 offset slice-len)))
+                                                          (if (not (field r :ok))
+                                                              (w/unavailable "VFS read failed"
+                                                                (list (list :desktop (field desktop :id))
+                                                                      (list :path path0)
+                                                                      (list :detail (w/tail (w/join "" (list (field r :stderr) (field r :stdout))) 500))))
+                                                              (let ((text (field r :stdout)))
+                                                                (list
+                                                                  (list :provider "vfs")
+                                                                  (list :vfs_ref (str "vfs://" (field desktop :id) "/" path0))
+                                                                  (list :desktop (field desktop :id))
+                                                                  (list :path path0)
+                                                                  (list :content_id (field stat :content_id))
+                                                                  (list :stat stat)
+                                                                  (list :offset offset)
+                                                                  (list :length slice-len)
+                                                                  (list :eof (>= (+ offset slice-len) size))
+                                                                  (list :next_offset (if (< (+ offset slice-len) size) (str (+ offset slice-len)) nil))
+                                                                  (list :truncated (< (+ offset slice-len) size))
+                                                                  (list :media_type mime)
+                                                                  (list :encoding "utf8")
+                                                                  (list :text text)
+                                                                  (list :__content (list (list (list :type "text") (list :text text))))))))
+                                                        (if (and (w/media-image? mime)
+                                                                 (= slice-len size)
+                                                                 (= offset 0)
+                                                                 (<= slice-len 2097152))
+                                                            (let ((r (w/vfs-read-base64 ctx desktop path0)))
+                                                              (if (not (field r :ok))
+                                                                  (w/unavailable "VFS read failed"
+                                                                    (list (list :desktop (field desktop :id))
+                                                                          (list :path path0)
+                                                                          (list :detail (w/tail (field r :stderr) 500))))
+                                                                  (let ((lines (string-split (w/trim (field r :stdout)) "\n")))
+                                                                    (let ((data (first lines)) (checksum (nth 1 lines)))
+                                                                      (list
+                                                                        (list :provider "vfs")
+                                                                        (list :vfs_ref (str "vfs://" (field desktop :id) "/" path0))
+                                                                        (list :desktop (field desktop :id))
+                                                                        (list :path path0)
+                                                                        (list :content_id (field stat :content_id))
+                                                                        (list :stat stat)
+                                                                        (list :offset offset)
+                                                                        (list :length slice-len)
+                                                                        (list :eof #t)
+                                                                        (list :next_offset nil)
+                                                                        (list :truncated #f)
+                                                                        (list :media_type mime)
+                                                                        (list :encoding "base64")
+                                                                        (list :delivered_as "image")
+                                                                        (list :mime_type mime)
+                                                                        (list :byte_length slice-len)
+                                                                        (list :checksum checksum)
+                                                                        (list :__content
+                                                                          (list (list (list :type "image")
+                                                                                      (list :data data)
+                                                                                      (list :mimeType mime)))))))))
+                                                            (list
+                                                              (list :provider "vfs")
+                                                              (list :vfs_ref (str "vfs://" (field desktop :id) "/" path0))
+                                                              (list :desktop (field desktop :id))
+                                                              (list :path path0)
+                                                              (list :content_id (field stat :content_id))
+                                                              (list :stat stat)
+                                                              (list :offset offset)
+                                                              (list :length slice-len)
+                                                              (list :eof (>= (+ offset slice-len) size))
+                                                              (list :next_offset (if (< (+ offset slice-len) size) (str (+ offset slice-len)) nil))
+                                                              (list :truncated (< (+ offset slice-len) size))
+                                                              (list :media_type mime)
+                                                              (list :encoding "binary")
+                                                              (list :binary #t)
+                                                              (list :delivered_as "resource_link")
+                                                              (list :size size)
+                                                              (list :range (list (list :offset offset) (list :length slice-len)))
+                                                              (list :hint "Binary content is not inlined. Fetch it through the authorized VFS transfer path; this resource_link is the stable reference.")
+                                                              (list :__content
+                                                                (list
+                                                                  (list
+                                                                    (list :type "resource_link")
+                                                                    (list :uri (str "vfs://" (field desktop :id) "/" path0))
+                                                                    (list :name (w/last-segment path0))
+                                                                    (list :mimeType mime)
+                                                                    (list :size size)))))))))))))))))))))))))))
+
+(defun w/head (text n)
+  (string-join (take n (string-chars (str text))) ""))
+
+;;; ---------------------------------------------------------------------------
+;;; docs/sheets read family (canonical docs HTTP surface)
+
+(defun w/docs-desktop (ctx)
+  (w/env ctx :docs_desktop "personal"))
+
+(defun w/docs-origin (ctx)
+  (let ((origin (w/env ctx :docs_origin "http://127.0.0.1:8814")))
+    (if (w/suffix? origin "/")
+        (string-join (take (- (length (string-chars origin)) 1) (string-chars origin)) "")
+        origin)))
+
+(defun w/docs-desktop-ok (desktop ctx)
+  (let ((id (field desktop :id)))
+    (let ((expected (w/docs-desktop ctx)))
+      (if (= id expected)
+          #t
+          (w/denied "Docs/Sheets surface is scoped to the configured Desktop"
+            (list (list :desktop id) (list :expected expected)))))))
+
+(defun w/docs-get (ctx path)
+  (let ((origin (w/docs-origin ctx))
+        (desktop (w/docs-desktop ctx)))
+    (let ((url (str origin path))
+          (hdr (str "x-fungos-desktop: " desktop)))
+      (let ((r (w/exec
+                  (str "tmp=$(mktemp); tmp2=$(mktemp); trap 'rm -f \"$tmp\" \"$tmp2\"' EXIT; "
+                       "code=$(curl -sS --max-time 15 -o \"$tmp\" -w '%{http_code}' "
+                       "-H 'content-type: application/json' "
+                       "-H " (w/sh-quote hdr) " -H 'accept: application/json' "
+                       (w/sh-quote url) " 2>\"$tmp2\") || { cat \"$tmp2\" >&2; exit 7; }; "
+                       "printf '%s\n' \"$code\"; cat \"$tmp\""))))
+        (if (not (field r :ok))
+            (list (list :ok #f) (list :error (w/err -32000 "fetch failed" nil "unavailable" #f)))
+            (let ((lines (string-split (field r :stdout) "\n")))
+              (let ((status-text (w/trim (first lines)))
+                    (body-text (w/join "\n" (rest lines))))
+                (let ((status (w/to-number status-text 0)))
+                  (let ((body (if (= (w/trim body-text) "")
+                                  nil
+                                  (let ((parsed (try-eval (list 'json-decode body-text))))
+                                    (if (ok? parsed)
+                                        (value parsed)
+                                        (list (list :error body-text)))))))
+                    (list (list :ok #t) (list :status status) (list :body body)))))))))))
+
+(defun w/docs-list (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/vfs-error? desktop)
+        desktop
+        (let ((okd (w/docs-desktop-ok desktop ctx)))
+          (if (not (= okd #t))
+              okd
+              (let ((r (w/docs-get ctx "/api/docs")))
+                (if (not (field r :ok))
+                    (field r :error)
+                    (let ((status (field r :status)) (body (field r :body)))
+                      (if (not (and (>= status 200) (< status 300)))
+                          (w/err (cond ((= status 409) -32010) ((= status 404) -32005) (else -32004))
+                            (let ((bodymsg (if (nil? body) nil (field body :error))))
+                              (if (nil? bodymsg) (str "Docs surface HTTP " status) (str bodymsg)))
+                            (list (list :status status) (list :body body))
+                            "unavailable" #f)
+                          (list
+                            (list :provider "docs")
+                            (list :desktop (w/docs-desktop ctx))
+                            (list :documents (if (nil? (field body :documents))
+                                                 (list)
+                                                 (field body :documents)))))))))))))
+
+(defun w/docs-read (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/vfs-error? desktop)
+        desktop
+        (let ((okd (w/docs-desktop-ok desktop ctx)))
+          (if (not (= okd #t))
+              okd
+              (let ((id (w/trim (if (nil? (field args :doc_id)) "" (str (field args :doc_id))))))
+                (if (or (= id "") (string-contains? id "/"))
+                    (w/invalid "doc_id is required" nil)
+                    (let ((r (w/docs-get ctx (str "/api/docs/" id))))
+                      (if (not (field r :ok))
+                          (field r :error)
+                          (let ((status (field r :status)) (body (field r :body)))
+                            (if (not (and (>= status 200) (< status 300)))
+                                (w/err (cond ((= status 409) -32010) ((= status 404) -32005) (else -32004))
+                                  (let ((bodymsg (if (nil? body) nil (field body :error))))
+                                    (if (nil? bodymsg) (str "Docs surface HTTP " status) (str bodymsg)))
+                                  (list (list :status status) (list :body body))
+                                  "unavailable" #f)
+                                (list
+                                  (list :provider "docs")
+                                  (list :desktop (w/docs-desktop ctx))
+                                  (list :doc body)))))))))))))
+
+(defun w/sheets-read (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/vfs-error? desktop)
+        desktop
+        (let ((okd (w/docs-desktop-ok desktop ctx)))
+          (if (not (= okd #t))
+              okd
+              (let ((id (w/trim (if (nil? (field args :doc_id)) "" (str (field args :doc_id)))))
+                    (sheet-ref (if (nil? (field args :sheet_ref)) "" (str (field args :sheet_ref)))))
+                (let ((r (w/docs-get ctx (str "/api/docs/" id))))
+                  (if (not (field r :ok))
+                      (field r :error)
+                      (let ((status (field r :status)) (body (field r :body)))
+                        (if (not (and (>= status 200) (< status 300)))
+                            (w/err (cond ((= status 409) -32010) ((= status 404) -32005) (else -32004))
+                              (let ((bodymsg (if (nil? body) nil (field body :error))))
+                                (if (nil? bodymsg) (str "Docs surface HTTP " status) (str bodymsg)))
+                              (list (list :status status) (list :body body))
+                              "unavailable" #f)
+                            (let ((sheets (field body :sheets)))
+                              (let ((sheet (if (nil? sheets) nil (w/lookup sheets sheet-ref))))
+                                (if (nil? sheet)
+                                    (w/not-found "sheet not found in document"
+                                      (list (list :doc_id (field body :id)) (list :sheet_ref (field args :sheet_ref))))
+                                    (list
+                                      (list :provider "sheets")
+                                      (list :desktop (w/docs-desktop ctx))
+                                      (list :doc_id (field body :id))
+                                      (list :sheet sheet)))))))))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; tasks family (Marbles records lineage read projections)
+
+(defun w/file-exists? (path)
+  (field (w/exec (str "test -e " (w/sh-quote path))) :ok))
+
+(defun w/strip-env-value (raw)
+  (let ((t (w/trim raw)))
+    (let ((chars (string-chars t)))
+      (if (> (length chars) 0)
+          (let ((first-ch (first chars)))
+            (let ((t2 (if (or (= first-ch "\"") (= first-ch "'"))
+                          (string-join (drop 1 (string-chars t)) "")
+                          t)))
+              (let ((c2 (string-chars t2)))
+                (if (> (length c2) 0)
+                    (let ((last-ch (last-of c2)))
+                      (if (or (= last-ch "\"") (= last-ch "'"))
+                          (string-join (take (- (length c2) 1) c2) "")
+                          t2))
+                    t2))))
+          t))))
+
+(defun w/env-assign (lines key)
+  (if (nil? lines)
+      nil
+      (let ((line (w/trim (first lines))))
+        (if (w/prefix? line (str key "="))
+            (w/strip-env-value (string-join (drop (+ (length (string-chars key)) 1) (string-chars line)) ""))
+            (w/env-assign (rest lines) key)))))
+
+(defun w/mb-policy-path (ctx)
+  (let ((value (w/env ctx :mb_policy nil)))
+    (if (or (nil? value) (= value ""))
+        (str (field (field ctx :env) :home) "/.config/fungos/commands/mb.env")
+        value)))
+
+(defun w/mb-policy (ctx)
+  (let ((path (w/mb-policy-path ctx)))
+    (let ((text (w/read-file path)))
+      (list
+        (list :policy_path path)
+        (list :book (if (nil? text) nil (w/env-assign (string-split text "\n") "RECORDS_BOOK")))
+        (list :records_root (if (nil? text) nil (w/env-assign (string-split text "\n") "RECORDS_ROOT")))
+        (list :collection (if (nil? text) nil (w/env-assign (string-split text "\n") "RECORDS_COLLECTION")))
+        (list :native_db (str (field (field ctx :env) :home) "/.marbles/marbles.db"))))))
+
+(defun w/tasks-lineage-kind (ctx)
+  (let ((raw (w/env ctx :tasks_lineage "records")))
+    (if (= raw "native") "native" "records")))
+
+(defun w/mb-bin (ctx) (w/env ctx :mb_bin "mb"))
+
+(defun w/mb-run (ctx desktop command)
+  (let ((bin (w/mb-bin ctx))
+        (root (str (field desktop :root)))
+        (book (if (nil? (field desktop :book)) "" (str (field desktop :book)))))
+    (w/exec
+      (str "if [ -d " (w/sh-quote root) " ]; then cd " (w/sh-quote root) "; fi; "
+           "RECORDS_BOOK=" (w/sh-quote book) " FUNGOS_RECORDS_BOOK=" (w/sh-quote book)
+           " " (w/sh-quote bin) " " command))))
+
+(defun w/lineage-records (ctx desktop policy)
+  (let ((book (if (or (nil? desktop) (nil? (field desktop :book)))
+                  (field policy :book)
+                  (field desktop :book))))
+    (list
+      (list :kind "records")
+      (list :binary (w/mb-bin ctx))
+      (list :book book)
+      (list :records_root (field policy :records_root))
+      (list :collection (field policy :collection))
+      (list :policy_path (field policy :policy_path))
+      (list :desktop (if (nil? desktop) nil (field desktop :id)))
+      (list :desktop_name (if (nil? desktop) nil (field desktop :name))))))
+
+(defun w/lineage-native (ctx policy)
+  (list
+    (list :kind "native")
+    (list :binary "marbles")
+    (list :database (field policy :native_db))
+    (list :database_exists (w/file-exists? (field policy :native_db)))))
+
+(defun w/lineage-for (ctx desktop policy kind)
+  (if (= kind "native")
+      (w/lineage-native ctx policy)
+      (w/lineage-records ctx desktop policy)))
+
+(defun w/task-projects (ctx)
+  (let ((entry (w/policy-entry ctx)))
+    (if (not (nil? entry))
+        (let ((tasks (field entry :tasks)))
+          (if (nil? tasks) (list) tasks))
+        (if (or (= (w/principal ctx) "local") (= (w/principal ctx) (w/env ctx :default_principal "local")))
+            (let ((raw (w/env ctx :task_projects "")))
+              (if (= raw "") (list)
+                  (if (= raw "*") "*"
+                      (filter 'w/non-empty (map 'w/trim-str (string-split raw ","))))))
+            (list)))))
+
+(defun w/trim-str (value) (string-trim (str value)))
+
+(defun w/task-project-allowed? (ctx project)
+  (let ((allowed (w/task-projects ctx)))
+    (cond
+      ((= allowed "*") #t)
+      ((nil? allowed) #f)
+      ((> (w/count (filter-with 'w/item-eq-id "*" allowed)) 0) #t)
+      ((> (w/count (filter-with 'w/item-eq-id (str project) allowed)) 0) #t)
+      (else #f))))
+
+(defun w/task-visible (task ctx)
+  (w/task-project-allowed? ctx (field task :project)))
+
+(defun w/task-scope (ctx requested-project)
+  (list
+    (list :kind (if requested-project "project" "store-wide"))
+    (list :desktop (w/principal ctx))
+    (list :book nil)
+    (list :project requested-project)
+    (list :store_wide (not requested-project))
+    (list :project_is_identity #f)
+    (list :authorized_task_projects (w/task-projects ctx))
+    (list :note (if requested-project
+                    "This page is scoped to one project."
+                    "This is a bounded page across the authorized task projects, not a promise that every project is present."))))
+
+(defun w/task-scope-full (ctx desktop requested-project)
+  (list
+    (list :kind (if (not (nil? requested-project)) "project" "store-wide"))
+    (list :desktop (if (nil? desktop) nil (field desktop :id)))
+    (list :book (if (nil? desktop) nil (field desktop :book)))
+    (list :project requested-project)
+    (list :store_wide (nil? requested-project))
+    (list :project_is_identity #f)
+    (list :authorized_task_projects (w/task-projects ctx))
+    (list :note (if (not (nil? requested-project))
+                    "This page is scoped to one project."
+                    "This is a bounded page across the authorized task projects, not a promise that every project is present."))))
+
+(defun w/url-b64-encode (text)
+  (let ((r (w/exec (str "printf '%s' " (w/sh-quote text) " | base64 | tr '+/' '-_' | tr -d '=\n'"))))
+    (if (field r :ok) (w/trim (field r :stdout)) "")))
+
+(defun w/decode-offset (cursor)
+  (if (or (nil? cursor) (= (str cursor) ""))
+      0
+      (let ((r (w/exec (str "printf '%s' " (w/sh-quote (str cursor))
+                            " | tr '_-' '/+' | awk '{l=length($0)%4; if(l==2) printf \"%s==\", $0; else if(l==3) printf \"%s=\", $0; else printf \"%s\", $0}' | base64 -d 2>/dev/null"))))
+        (if (not (field r :ok))
+            0
+            (let ((v (w/json-or-nil (w/trim (field r :stdout)))))
+              (if (nil? v) 0
+                  (let ((offset (w/to-number (field v :offset) 0)))
+                    (w/max 0 (w/min offset 200)))))))))
+
+(defun w/encode-cursor (offset)
+  (w/url-b64-encode (str "{\"offset\":" offset "}")))
+
+(defun w/tasks-manifest (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/vfs-error? desktop)
+        desktop
+        (let ((policy (w/mb-policy ctx)))
+          (let ((r (w/mb-run ctx desktop "manifest")))
+            (if (not (field r :ok))
+                (w/err -32004 "the installed Marbles backend does not export a command manifest"
+                  (list (list :required "mb manifest (records lineage)")
+                        (list :detail (w/trim (str (field r :stderr) (field r :stdout)))))
+                  "unavailable" #f)
+                (let ((manifest (w/json-or-nil (w/trim (field r :stdout)))))
+                  (list
+                    (list :provider "marbles")
+                    (list :lineage (w/lineage-records ctx desktop policy))
+                    (list :manifest manifest)
+                    (list :cache (list (list :max_age_seconds 0)
+                                       (list :invalidate_on "binary/version change; tools/list is not mutated by this call")))))))))))
+
+(defun w/lower-pairs ()
+  (list (list "A" "a") (list "B" "b") (list "C" "c") (list "D" "d") (list "E" "e")
+        (list "F" "f") (list "G" "g") (list "H" "h") (list "I" "i") (list "J" "j")
+        (list "K" "k") (list "L" "l") (list "M" "m") (list "N" "n") (list "O" "o")
+        (list "P" "p") (list "Q" "q") (list "R" "r") (list "S" "s") (list "T" "t")
+        (list "U" "u") (list "V" "v") (list "W" "w") (list "X" "x") (list "Y" "y")
+        (list "Z" "z")))
+
+(defun w/lower-step (text pairs)
+  (if (nil? pairs)
+      text
+      (let ((pair (first pairs)))
+        (w/lower-step (string-replace text (first pair) (nth 1 pair)) (rest pairs)))))
+
+(defun w/lower (text)
+  (w/lower-step (str text) (w/lower-pairs)))
+
+(defun w/task-text (task)
+  (str (field task :id) " " (field task :title) " "
+       (if (nil? (field task :description)) "" (field task :description)) " "
+       (w/join " " (w/vec (field task :labels)))))
+
+(defun w/task-filter-match (task args)
+  (let ((query (if (nil? (field args :query)) "" (str (field args :query))))
+        (status (if (nil? (field args :status)) "" (str (field args :status))))
+        (itype (if (not (nil? (field args :issue_type))) (str (field args :issue_type))
+                   (if (not (nil? (field args :type))) (str (field args :type)) "")))
+        (assignee (if (nil? (field args :assignee)) "" (str (field args :assignee))))
+        (label (if (nil? (field args :label)) "" (str (field args :label))))
+        (blocked (and (not (nil? (field args :blocked))) (= (field args :blocked) #t))))
+    (and
+      (or (= query "") (string-contains? (w/lower (w/task-text task)) (w/lower query)))
+      (or (= status "") (= (field task :status) status))
+      (or (= itype "") (= (field task :issue_type) itype))
+      (or (= assignee "") (= (field task :assignee) assignee))
+      (or (= label "") (> (w/count (filter-with 'w/item-eq-id label (w/vec (field task :labels)))) 0))
+      (or (not blocked)
+          (= (field task :status) "blocked")
+          (> (w/to-number (field task :dependency_count) 0) 0)))))
+
+(defun w/filter-tasks (args tasks)
+  (filter-with 'w/task-filter-match args tasks))
+
+(defun w/tasks-list (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/vfs-error? desktop)
+        desktop
+        (if (nil? (field desktop :book))
+            (w/unavailable "Desktop has no Marbles book yet"
+              (list (list :desktop (field desktop :id))
+                    (list :proposed_book (str (field desktop :id) "/"
+                                              (let ((p (w/principal ctx)))
+                                                (if (string-contains? p "@") (first (string-split p "@")) "avery"))
+                                              "/marbles"))
+                    (list :note "This is read-only discovery; no book was created automatically.")))
+            (let ((requested (if (or (nil? (field args :project)) (= (str (field args :project)) ""))
+                                 nil (str (field args :project)))))
+              (if (and (not (nil? requested)) (not (w/task-project-allowed? ctx requested)))
+                  (w/denied "task project is outside the authorized scope"
+                    (list (list :project requested)
+                          (list :principal (w/principal ctx))
+                          (list :allowed_task_projects (w/task-projects ctx))))
+                  (let ((policy (w/mb-policy ctx))
+                        (limit (w/max 1 (w/min (w/to-number (field args :limit) 20) 50)))
+                        (offset (w/decode-offset (field args :cursor)))
+                        (kind (w/tasks-lineage-kind ctx)))
+                    (let ((status (if (nil? (field args :status)) "" (str (field args :status))))
+                          (itype (if (not (nil? (field args :issue_type)))
+                                     (str (field args :issue_type))
+                                     (if (not (nil? (field args :type))) (str (field args :type)) "")))
+                          (assignee (if (nil? (field args :assignee)) "" (str (field args :assignee))))
+                          (label (if (nil? (field args :label)) "" (str (field args :label))))
+                          (query (if (nil? (field args :query)) "" (str (field args :query))))
+                          (ready (and (not (nil? (field args :ready))) (= (field args :ready) #t)))
+                          (blocked (and (not (nil? (field args :blocked))) (= (field args :blocked) #t)))
+                          (allflag (or (and (not (nil? (field args :all))) (= (field args :all) #t)) (= status "closed"))))
+                      (let ((filtered (or (not (= query "")) (not (= status "")) (not (= itype ""))
+                                          (not (= assignee "")) (not (= label "")) blocked)))
+                        (let ((fetch-limit (if filtered 200 (w/min (+ offset limit 1) 201))))
+                          (let ((cmd
+                                  (if filtered
+                                      (str (if (not (nil? requested)) (str "--project " (w/sh-quote requested) " ") "")
+                                           "search "
+                                           (if (not (= query "")) (str "--query " (w/sh-quote query) " ") "")
+                                           (if (not (= status "")) (str "--status " (w/sh-quote status) " ") "")
+                                           (if (not (= itype "")) (str "--type " (w/sh-quote itype) " ") "")
+                                           (if (not (= assignee "")) (str "--assignee " (w/sh-quote assignee) " ") "")
+                                           (if (not (= label "")) (str "--label " (w/sh-quote label) " ") "")
+                                           (if ready "--ready " "")
+                                           (if blocked "--blocked " "")
+                                           (if allflag "--all " "")
+                                           "--limit " (str (w/min fetch-limit 200)))
+                                      (str (if (not (nil? requested)) (str "--project " (w/sh-quote requested) " ") "")
+                                           (if (or ready (= kind "native")) (if ready "ready " "list ") "list ")
+                                           (if (= kind "records") "--json " "--json ")
+                                           "--limit " (str fetch-limit)))))
+                            (let ((r (w/mb-run ctx desktop cmd)))
+                              (if (not (field r :ok))
+                                  (w/err -32001 (w/trim (str (field r :stderr) (field r :stdout)))
+                                    (list (list :command (w/mb-bin ctx)) (list :kind "command") (list :retryable #f))
+                                    "unavailable" #f)
+                                  (let ((rows0 (w/json-or-nil (w/trim (field r :stdout)))))
+                                    (let ((all (w/vec (w/seq rows0))))
+                                      (let ((visible (w/vec (w/seq (filter-with 'w/task-visible ctx all)))))
+                                        (let ((matched (w/vec (w/seq (w/filter-tasks args visible)))))
+                                            (let ((page (w/vec (take limit (drop offset matched)))))
+                                              (let ((more (or (> (w/count matched) (+ offset limit))
+                                                              (and filtered (>= (w/count all) fetch-limit)))))
+                                                (list
+                                                  (list :provider "marbles")
+                                                  (list :lineage (w/lineage-for ctx desktop policy kind))
+                                                  (list :other_lineage (w/lineage-for ctx desktop policy (if (= kind "native") "records" "native")))
+                                                  (list :query (list
+                                                                 (list :ready ready)
+                                                                 (list :blocked blocked)
+                                                                 (list :project requested)
+                                                                 (list :status (if (= status "") nil status))
+                                                                 (list :issue_type (if (= itype "") nil itype))
+                                                                 (list :assignee (if (= assignee "") nil assignee))
+                                                                 (list :label (if (= label "") nil label))
+                                                                 (list :text (if (= query "") nil query))
+                                                                 (list :all allflag)))
+                                                  (list :scope (w/task-scope-full ctx desktop requested))
+                                                  (list :source (if filtered "mb search"
+                                                                    (str (w/mb-bin ctx) (if ready " ready" " list"))))
+                                                  (list :tasks page)
+                                                  (list :total_fetched (w/count all))
+                                                  (list :total_matched (w/count matched))
+                                                  (list :total_known #f)
+                                                  (list :truncated (or (>= (w/count all) fetch-limit) more))
+                                                  (list :cursor (list (list :offset offset) (list :limit limit)))
+                                                  (list :next_cursor (if more (w/encode-cursor (+ offset limit)) nil))))))))))))))))))))))
+
+(defun w/tasks-get (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/vfs-error? desktop)
+        desktop
+        (if (nil? (field desktop :book))
+            (w/unavailable "Desktop has no Marbles book yet"
+              (list (list :desktop (field desktop :id))
+                    (list :proposed_book (str (field desktop :id) "/"
+                                              (let ((p (w/principal ctx)))
+                                                (if (string-contains? p "@") (first (string-split p "@")) "avery"))
+                                              "/marbles"))))
+            (let ((id (w/trim (if (nil? (field args :task_id)) "" (str (field args :task_id))))))
+              (if (= id "")
+                  (w/invalid "task_id is required" nil)
+                  (let ((policy (w/mb-policy ctx))
+                        (kind (w/tasks-lineage-kind ctx)))
+                    (let ((r (w/mb-run ctx desktop (str "show " (w/sh-quote id) " --json"))))
+                      (if (not (field r :ok))
+                          (w/not-found "task not found in the selected Desktop lineage"
+                            (list (list :task_id id)
+                                  (list :primary (w/lineage-for ctx desktop policy kind))
+                                  (list :desktop (field desktop :id))
+                                  (list :hint "Pass a task id from this Desktop or explicitly request allow_other_lineage.")))
+                          (let ((rows (w/json-or-nil (w/trim (field r :stdout)))))
+                            (let ((task (if (and (not (nil? rows)) (not (nil? (first rows))))
+                                            (first rows) rows)))
+                              (if (nil? task)
+                                  (w/not-found "task not found"
+                                    (list (list :task_id id) (list :lineage (w/lineage-for ctx desktop policy kind))))
+                                  (if (not (w/task-project-allowed? ctx (field task :project)))
+                                      (w/denied "task is outside the authorized scope"
+                                        (list (list :task_id id)
+                                              (list :project (field task :project))
+                                              (list :principal (w/principal ctx))
+                                              (list :allowed_task_projects (w/task-projects ctx))))
+                                      (let ((rev-r (w/mb-run ctx desktop (str "revision " (w/sh-quote id)))))
+                                        (let ((revision
+                                                (if (field rev-r :ok)
+                                                    (w/json-or-nil (w/trim (field rev-r :stdout)))
+                                                    (list (list :unavailable #t)
+                                                          (list :reason (w/trim (str (field rev-r :stderr) (field rev-r :stdout))))))))
+                                          (list
+                                            (list :provider "marbles")
+                                            (list :lineage (w/lineage-for ctx desktop policy kind))
+                                            (list :task task)
+                                            (list :revision revision)
+                                            (list :audit (list (list :read_only #t)))))))))))))))))))
+
+(defun w/tasks-objective (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/vfs-error? desktop)
+        desktop
+        (let ((id (w/trim
+                    (let ((v (field args :goal_id)))
+                      (if (not (nil? v)) (str v)
+                          (let ((v2 (field args :objective_id)))
+                            (if (not (nil? v2)) (str v2)
+                                (let ((v3 (field args :task_id)))
+                                  (if (not (nil? v3)) (str v3) "")))))))))
+          (if (= id "")
+              (w/invalid "goal_id is required" nil)
+              (let ((policy (w/mb-policy ctx))
+                    (kind (w/tasks-lineage-kind ctx)))
+                (let ((r (w/mb-run ctx desktop (str "goal show " (w/sh-quote id)))))
+                  (if (not (field r :ok))
+                      (let ((stderr (w/trim (str (field r :stderr) (field r :stdout)))))
+                        (let ((kind (if (or (string-contains? stderr "no issue")
+                                            (string-contains? stderr "not found"))
+                                        "not_found" "command")))
+                          (w/err (if (= kind "not_found") -32005 -32001)
+                            stderr
+                            (list (list :command (w/mb-bin ctx))
+                                  (list :args (list "goal" "show" id))
+                                  (list :exit_code (field r :status))
+                                  (list :kind kind)
+                                  (list :retryable (not (= kind "not_found")))
+                                  (list :stderr (w/trim (field r :stderr))))
+                            kind #f)))
+                      (let ((value (w/json-or-nil (w/trim (field r :stdout)))))
+                        (let ((project (if (nil? (field value :issue)) nil (field (field value :issue) :project))))
+                          (if (not (w/task-project-allowed? ctx project))
+                              (w/denied "objective is outside the authorized scope"
+                                (list (list :goal_id id) (list :project project)))
+                              (list
+                                (list :provider "marbles")
+                                (list :lineage (w/lineage-for ctx nil policy kind))
+                                (list :scope (w/task-scope-full ctx desktop (if (nil? project) nil project)))
+                                (list :objective value)
+                                (list :note "goal/epic/task hierarchy is project-local; cross-project blockers are dependency edges.")))))))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; entrypoint
+
+(defun w/dispatch (tool args ctx)
+  (cond
+    ((= tool "desktops_list") (w/desktops-list ctx args))
+    ((= tool "vfs_list") (w/vfs-list ctx args))
+    ((= tool "vfs_stat") (w/vfs-stat ctx args))
+    ((= tool "vfs_read") (w/vfs-read ctx args))
+    ((= tool "docs_list") (w/docs-list ctx args))
+    ((= tool "docs_read") (w/docs-read ctx args))
+    ((= tool "sheets_read") (w/sheets-read ctx args))
+    ((= tool "tasks_list") (w/tasks-list ctx args))
+    ((= tool "tasks_get") (w/tasks-get ctx args))
+    ((= tool "tasks_objective") (w/tasks-objective ctx args))
+    ((= tool "tasks_manifest") (w/tasks-manifest ctx args))
+    (else (w/err -32601 (str "unknown native WIT tool: " tool) nil "not_found" #f))))
+
+(defun wit/call (tool args-json ctx-json)
+  (let ((args (if (or (nil? args-json) (= args-json "")) nil (json-decode args-json))))
+    (let ((ctx (json-decode ctx-json)))
+      (let ((result (w/dispatch tool (if (nil? args) (list) args) ctx)))
+        (println (json-encode result))))))

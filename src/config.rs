@@ -15,6 +15,10 @@ pub struct Config {
     pub auth_cache: Duration,
     pub native: NativeMode,
     pub principals_json: String,
+    pub wit_dir: String,
+    pub wit_families: String,
+    pub wit_catalog: bool,
+    pub wit_cache: Duration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,10 +81,22 @@ impl Config {
                 env::var("LOAM_GATEWAY_AUTH_CACHE_MS")
                     .ok()
                     .and_then(|value| value.parse().ok())
-                    .unwrap_or(2_000),
+                    .unwrap_or(30_000),
             ),
             native,
             principals_json: env::var("MYCELIUM_MCP_PRINCIPALS").unwrap_or_default(),
+            wit_dir: env::var("LOAM_GATEWAY_WIT_DIR")
+                .unwrap_or_else(|_| "/home/ajmwagar/work/mcp-gateway-loam-1214/gateway/wit/mcp-tools".to_string()),
+            wit_families: env::var("LOAM_GATEWAY_WIT_FAMILIES").unwrap_or_default(),
+            wit_catalog: env::var("LOAM_GATEWAY_WIT_CATALOG")
+                .map(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"))
+                .unwrap_or(false),
+            wit_cache: Duration::from_millis(
+                env::var("LOAM_GATEWAY_WIT_CACHE_MS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(1_000),
+            ),
         }
     }
 }
