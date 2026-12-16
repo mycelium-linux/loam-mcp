@@ -140,7 +140,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))
         .route("/readyz", get(health))
-        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     info!(%listen, native=?app.cfg.native, "loam mcp gateway listening");
