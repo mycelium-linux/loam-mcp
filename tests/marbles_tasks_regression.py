@@ -79,7 +79,7 @@ def main():
         epic, rid, ms, _ = rpc("tasks_list", {"desktop": "fpl", "issue_type": "epic", "all": True, "limit": 20})
         expect_epic = mb("search", "--type", "epic", "--all", "--limit", "200", "--json")
         assert task_ids(epic["tasks"]) == task_ids(expect_epic[:20]), epic
-        assert epic["total_fetched"] == len(expect_epic), (epic["total_fetched"], len(expect_epic))
+        assert epic["total_matched"] == len(expect_epic), (epic["total_matched"], len(expect_epic))
         r1.append(("epic", rid, ms, len(epic["tasks"]), epic["total_fetched"]))
         # ready/blocked
         ready, rid, ms, _ = rpc("tasks_list", {"desktop": "fpl", "ready": True, "limit": 20})

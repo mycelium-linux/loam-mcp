@@ -93,7 +93,7 @@ Enable families per environment (`LOAM_GATEWAY_WIT_FAMILIES`, comma-separated):
 desktops  desktops_list
 vfs       vfs_list, vfs_stat, vfs_read   (write/upload/search/get/media proxy)
 docs      docs_list, docs_read, sheets_read (writes proxy)
-tasks     tasks_list, tasks_get, tasks_objective, tasks_manifest (writes proxy)
+tasks     tasks_list, tasks_get, tasks_objective, tasks_manifest, tasks_stats (writes proxy)
 ```
 
 `LOAM_GATEWAY_WIT_CATALOG=1` merges WIT-generated entries into `tools/list` for
@@ -101,7 +101,11 @@ enabled families. Every native call still authorizes through the connector's
 `tool_list` with the caller's headers (cached), and WIT reads execute in the
 persistent Loam Soil image via `runtime/wit-projection.soil`. Results are cached
 for `LOAM_GATEWAY_WIT_CACHE_MS` (default 1000ms) and invalidated after any
-proxied tool call. Removing a family from `LOAM_GATEWAY_WIT_FAMILIES` and
+proxied tool call. `tasks_list` projects the complete authorized Records book
+through a bounded `mb list --all | jq` window, reports exact matched totals with
+a true offset cursor (no 200-row prefix cutoff), and marks bounded-cap results
+with `complete`/`continuation_required`. `tasks_stats` exposes existing `mb
+stats`/`mb portfolio` counts without granting move support. Removing a family from `LOAM_GATEWAY_WIT_FAMILIES` and
 restarting is the per-family rollback; `scripts/rollback.sh` remains full
 rollback to the Node connector.
 

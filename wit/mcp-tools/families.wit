@@ -248,6 +248,21 @@ interface tasks {
   /// @mcp.consent {"resource":"tasks","operation":"*","access":"read"}
   /// @mcp.input {"type":"object","properties":{}}
   manifest: func() -> result<json-string, tool-error>;
+  record tasks-stats-args {
+    desktop: option<string>,
+  }
+  /// Exact authorized Marbles project/status counts and backlog rollup from existing mb stats/portfolio commands. Read-only; preserves project ACLs and never invents totals.
+  /// @mcp.tool tasks_stats
+  /// @mcp.family tasks
+  /// @mcp.interface tasks
+  /// @mcp.function stats
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"tasks","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"}}}
+  stats-op: func(args: tasks-stats-args) -> result<json-string, tool-error>;
 }
 
 interface agents {
