@@ -105,7 +105,8 @@ proxied tool call. `tasks_list` projects the complete authorized Records book
 through a bounded `mb list --all | jq` window, reports exact matched totals with
 a true offset cursor (no 200-row prefix cutoff), and marks bounded-cap results
 with `complete`/`continuation_required`. `tasks_stats` exposes existing `mb
-stats`/`mb portfolio` counts without granting move support. Removing a family from `LOAM_GATEWAY_WIT_FAMILIES` and
+stats`/`mb portfolio` counts; `tasks_move` is proxied to the connector's
+within-Desktop native move path. Removing a family from `LOAM_GATEWAY_WIT_FAMILIES` and
 restarting is the per-family rollback; `scripts/rollback.sh` remains full
 rollback to the Node connector.
 

@@ -138,13 +138,14 @@ def main():
     assert stats["backlog"]["totals"] == raw_portfolio["totals"], (stats["backlog"], raw_portfolio["totals"])
     print("PASS tasks_stats", rid, ms, "projects", stats["stats"]["projects"], "total", stats["stats"]["total"], "ready", stats["backlog"]["totals"]["ready"])
 
-    # 4. Native move audit: do not implement move/project update.
+    # 4. Native move operation is exported; update still has no --project.
     manifest, rid, ms = rpc("tasks_manifest", {"desktop": "fpl"})
     ops = {o["name"]: o for o in manifest["manifest"]["operations"]}
-    assert "move" not in ops, "unexpected move operation"
+    assert "move" in ops, "native move operation missing"
+    assert ops["move"].get("mode") == "routine_write" and ops["move"].get("cas") == "--expect-revision", ops["move"]
     assert "--project" not in ops["update"]["args"], "unexpected update --project support"
     assert "project rm" in ops
-    print("PASS move audit: no move op; update lacks --project; untouched")
+    print("PASS move manifest: native move present; update lacks --project")
     print("MARBLES PAGING REGRESSION PASS")
 
 if __name__ == "__main__":
