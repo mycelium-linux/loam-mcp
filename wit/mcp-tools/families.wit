@@ -263,6 +263,66 @@ interface tasks {
   /// @mcp.consent {"resource":"tasks","operation":"*","access":"read"}
   /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"}}}
   stats-op: func(args: tasks-stats-args) -> result<json-string, tool-error>;
+  record tasks-move-args {
+    desktop: option<string>,
+    task-id: string,
+    to-project: option<string>,
+    to-parent: option<string>,
+    clear-parent: option<bool>,
+    expect-revision: option<s64>,
+    dry-run: option<bool>,
+    idempotency-key: option<string>,
+    request-id: option<string>,
+  }
+  /// Native revision-safe task move within one Desktop: change project and/or parent while preserving the canonical task id, history, evidence and dependency edges. Dry-run previews the diff without writing. Cross-Desktop moves are refused.
+  /// @mcp.tool tasks_move
+  /// @mcp.family tasks
+  /// @mcp.interface tasks
+  /// @mcp.function move
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"tasks","operation":"move","access":"write"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"source_desktop":{"type":"string"},"target_desktop":{"type":"string"},"to_desktop":{"type":"string"},"from_desktop":{"type":"string"},"task_id":{"type":"string"},"id":{"type":"string"},"to_project":{"type":"string"},"project":{"type":"string"},"to_parent":{"type":["string","null"]},"parent":{"type":["string","null"]},"clear_parent":{"type":"boolean"},"expect_revision":{"type":"integer","minimum":0},"expected_revision":{"type":"integer","minimum":0},"dry_run":{"type":"boolean"},"idempotency_key":{"type":"string"},"operations":{"type":"array","maxItems":20,"items":{"type":"object"}},"confirm":{"type":"boolean"},"request_id":{"type":"string"}}}
+  move-op: func(args: tasks-move-args) -> result<json-string, tool-error>;
+}
+
+interface loam {
+  use types.{json-string, tool-error};
+  record loam-images-list-args {
+    include-stopped: option<bool>,
+  }
+  /// List every live Loam image hosted by this MCP origin, including its id, mode, generation, spore, roots and principal context. Use the returned image id with loam_image_eval.
+  /// @mcp.tool loam_images_list
+  /// @mcp.family loam
+  /// @mcp.interface loam
+  /// @mcp.function images-list
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"list","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"include_stopped":{"type":"boolean","description":"Include images that are not currently live."}}}
+  images-list: func(args: loam-images-list-args) -> result<json-string, tool-error>;
+
+  record loam-image-eval-args {
+    image: option<string>,
+    source: string,
+    expect-generation: option<s64>,
+  }
+  /// Evaluate one bounded Soil form in a live Loam image and return its result. This is a persistent REPL: the selected image keeps state across calls. The actor is the authenticated caller; expect_generation provides an optional optimistic concurrency check.
+  /// @mcp.tool loam_image_eval
+  /// @mcp.family loam
+  /// @mcp.interface loam
+  /// @mcp.function image-eval
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"vfs","operation":"write","access":"write"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"image":{"type":"string","minLength":1,"maxLength":80,"description":"Live image id; defaults to the gateway image."},"source":{"type":"string","minLength":1,"maxLength":32768,"description":"One bounded Soil expression to evaluate in the persistent image."},"expect_generation":{"type":"integer","minimum":0,"description":"Optional optimistic generation check."}},"required":["source"]}
+  image-eval: func(args: loam-image-eval-args) -> result<json-string, tool-error>;
 }
 
 interface agents {
@@ -1141,6 +1201,7 @@ interface journals {
 world mcp-tools {
   export types;
   export tasks;
+  export loam;
   export agents;
   export vfs;
   export media;

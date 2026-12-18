@@ -147,6 +147,66 @@ impl LoamClient {
             .map_err(|error| LoamError::Shape(format!("invalid JSON response: {error}")))
     }
 
+    /// List every image record owned by the loamd supervisor.
+    pub async fn list_images(&self) -> Result<Value, LoamError> {
+        let response = tokio::time::timeout(self.timeout, self.request(&json!({"op": "image-list"})))
+            .await
+            .map_err(|_| LoamError::Timeout)??;
+        if !response.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(LoamError::Remote(
+                response
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("loamd returned an error")
+                    .to_string(),
+            ));
+        }
+        Ok(response.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Evaluate one form in a named live image. Unlike `eval`, the image can be
+    /// chosen per call so an authorized operator can REPL any live image, not
+    /// only the gateway's configured default.
+    pub async fn eval_image(
+        &self,
+        image: &str,
+        source: &str,
+        actor: Option<&str>,
+        expected_generation: Option<u64>,
+    ) -> Result<Value, LoamError> {
+        let mut request = json!({"op": "image-eval", "id": image, "source": source});
+        if let Some(actor) = actor {
+            request["actor"] = json!(actor);
+        }
+        if let Some(generation) = expected_generation {
+            request["expected_generation"] = json!(generation);
+        }
+        let response = tokio::time::timeout(self.timeout, self.request(&request))
+            .await
+            .map_err(|_| LoamError::Timeout)??;
+        if !response.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(LoamError::Remote(
+                response
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("loamd returned an error")
+                    .to_string(),
+            ));
+        }
+        let data = response
+            .get("data")
+            .ok_or_else(|| LoamError::Shape("missing data".into()))?;
+        if !data.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(LoamError::Remote(
+                data.get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image runtime returned an error")
+                    .to_string(),
+            ));
+        }
+        Ok(data.get("result").cloned().unwrap_or(Value::Null))
+    }
+
     pub fn image(&self) -> &str {
         &self.image
     }

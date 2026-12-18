@@ -221,6 +221,7 @@ pub fn soil_supports(tool: &str) -> bool {
             | "tasks_objective"
             | "tasks_manifest"
             | "tasks_stats"
+            | "tasks_move"
     )
 }
 

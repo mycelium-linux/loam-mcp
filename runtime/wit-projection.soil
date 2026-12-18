@@ -80,6 +80,16 @@
                 (nth 1 pair)
                 (w/lookup (rest obj) key))))))
 
+(defun w/has-key? (obj key)
+  (if (nil? obj)
+      #f
+      (let ((pair (first obj)))
+        (if (nil? pair)
+            #f
+            (if (= (w/key-string (first pair)) key)
+                #t
+                (w/has-key? (rest obj) key))))))
+
 (defun w/err (code message data kind retryable)
   (list
     (list :__mcp_error
@@ -1347,6 +1357,142 @@
                                 (list :objective value)
                                 (list :note "goal/epic/task hierarchy is project-local; cross-project blockers are dependency edges.")))))))))))))
 
+(defun w/move-string-arg (args keys)
+  (if (nil? keys)
+      nil
+      (let ((v (field args (first keys))))
+        (if (nil? v)
+            (w/move-string-arg args (rest keys))
+            (let ((text (w/trim (str v))))
+              (if (= text "") nil text))))))
+
+(defun w/move-parent-change (args)
+  (cond
+    ((= (field args :clear_parent) #t) (list (list :changed #t) (list :value nil)))
+    ((w/has-key? args "to_parent")
+     (let ((v (field args :to_parent)))
+       (list (list :changed #t)
+             (list :value
+               (if (or (nil? v) (= (str v) "") (= (str v) "none") (= (str v) "null"))
+                   nil (w/trim (str v)))))))
+    ((w/has-key? args "parent")
+     (let ((v (field args :parent)))
+       (list (list :changed #t)
+             (list :value
+               (if (or (nil? v) (= (str v) "") (= (str v) "none") (= (str v) "null"))
+                   nil (w/trim (str v)))))))
+    (else (list (list :changed #f) (list :value nil)))))
+
+(defun w/move-int-arg (args k1 k2)
+  (let ((v (field args k1)))
+    (if (nil? v)
+        (let ((v2 (field args k2)))
+          (if (nil? v2) nil (w/to-number v2 nil)))
+        (w/to-number v nil))))
+
+(defun w/move-error (stderr code kind)
+  (w/err code stderr
+    (list (list :kind kind) (list :retryable #f))
+    "unavailable" #f))
+
+(defun w/tasks-move (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/vfs-error? desktop)
+        desktop
+        (if (nil? (field desktop :book))
+            (w/unavailable "Desktop has no Marbles book yet"
+              (list (list :desktop (field desktop :id))))
+            (let ((selected (str (field desktop :id))))
+              (let ((source (w/move-string-arg args (list :source_desktop :from_desktop)))
+                    (target (w/move-string-arg args (list :target_desktop :to_desktop))))
+                (if (or (and (not (nil? source)) (not (= source selected)))
+                        (and (not (nil? target)) (not (= target selected))))
+                    (w/denied "cross-Desktop move is refused; within-Desktop moves only"
+                      (list (list :desktop selected)
+                            (list :source_desktop source)
+                            (list :target_desktop target)))
+                    (let ((raw-id (w/move-string-arg args (list :task_id :id))))
+                      (if (nil? raw-id)
+                          (w/invalid "task_id is required" nil)
+                          (let ((id raw-id))
+                            (let ((current-r (w/mb-run ctx desktop (str "show " (w/sh-quote id) " --json"))))
+                              (if (not (field current-r :ok))
+                                  (w/not-found "task not found in the selected Desktop lineage"
+                                    (list (list :task_id id) (list :desktop selected)))
+                                  (let ((rows (w/json-or-nil (w/trim (field current-r :stdout)))))
+                                    (let ((task (if (and (not (nil? rows)) (not (nil? (first rows))))
+                                                    (first rows) rows)))
+                                      (if (nil? task)
+                                          (w/not-found "task not found" (list (list :task_id id)))
+                                          (let ((cur-project (str (field task :project))))
+                                            (if (not (w/task-project-allowed? ctx cur-project))
+                                                (w/denied "task is outside the authorized scope"
+                                                  (list (list :task_id id) (list :project cur-project)))
+                                                (let ((to-project-raw (w/move-string-arg args (list :to_project :target_project :project))))
+                                                  (let ((to-project (if (nil? to-project-raw) cur-project to-project-raw)))
+                                                    (if (not (w/task-project-allowed? ctx to-project))
+                                                        (w/denied "destination project is outside the authorized scope"
+                                                          (list (list :task_id id) (list :project to-project)))
+                                                        (let ((parent (w/move-parent-change args)))
+                                                          (let ((parent-id (field parent :value)))
+                                                            (let ((parent-r (if (nil? parent-id) nil
+                                                                                (w/mb-run ctx desktop (str "show " (w/sh-quote parent-id) " --json")))))
+                                                              (if (and (not (nil? parent-id)) (not (field parent-r :ok)))
+                                                                  (w/invalid "parent task not found" (list (list :parent parent-id)))
+                                                                  (let ((parent-task (if (nil? parent-id) nil
+                                                                                         (let ((prows (w/json-or-nil (w/trim (field parent-r :stdout)))))
+                                                                                           (if (and (not (nil? prows)) (not (nil? (first prows)))) (first prows) prows)))))
+                                                                    (if (and (not (nil? parent-id))
+                                                                             (or (nil? parent-task)
+                                                                                 (not (= (str (field parent-task :project)) to-project))))
+                                                                        (w/invalid "parent must be in the destination project"
+                                                                          (list (list :parent parent-id) (list :destination_project to-project)))
+                                                                        (let ((rev-r (w/mb-run ctx desktop (str "revision " (w/sh-quote id)))))
+                                                                          (let ((rev-j (if (field rev-r :ok) (w/json-or-nil (w/trim (field rev-r :stdout))) nil)))
+                                                                            (let ((current-rev (w/to-number (if (nil? rev-j) nil (field rev-j :revision)) nil)))
+                                                                              (let ((expected-raw (w/move-int-arg args :expect_revision :expected_revision)))
+                                                                                (let ((expected (if (nil? expected-raw) current-rev expected-raw)))
+                                                                                  (cond
+                                                                                    ((nil? current-rev)
+                                                                                     (w/err -32009 "a current revision is required for a conditional move"
+                                                                                       (list (list :task_id id) (list :revision rev-j)) "conflict" #f))
+                                                                                    ((not (= expected current-rev))
+                                                                                     (w/err -32009 "revision conflict; the task changed since it was read"
+                                                                                       (list (list :task_id id) (list :expected_revision expected) (list :current_revision current-rev)) "conflict" #f))
+                                                                                    (else
+                                                                                     (let ((dry-run (= (field args :dry_run) #t)))
+                                                                                       (let ((cmd (str "move " (w/sh-quote id)
+                                                                                                       (if (nil? to-project-raw) "" (str " --to-project " (w/sh-quote to-project)))
+                                                                                                       (if (field parent :changed)
+                                                                                                           (if (nil? parent-id) " --clear-parent" (str " --parent " (w/sh-quote parent-id)))
+                                                                                                           "")
+                                                                                                       " --expect-revision " (str expected)
+                                                                                                       (if dry-run " --dry-run" ""))))
+                                                                                         (let ((r (w/mb-run ctx desktop cmd)))
+                                                                                           (if (not (field r :ok))
+                                                                                               (let ((stderr (w/trim (str (field r :stderr) (field r :stdout)))))
+                                                                                                 (if (string-contains? stderr "revision conflict")
+                                                                                                     (w/err -32009 "revision conflict; the task changed since it was read"
+                                                                                                       (list (list :task_id id) (list :expected_revision expected)) "conflict" #f)
+                                                                                                     (w/err -32001 stderr
+                                                                                                       (list (list :command (w/mb-bin ctx)) (list :kind "command") (list :retryable #f))
+                                                                                                       "unavailable" #f)))
+                                                                                               (let ((outcome (w/json-or-nil (w/trim (field r :stdout)))))
+                                                                                                 (if (nil? outcome)
+                                                                                                     (w/err -32002 "Marbles move returned invalid JSON" nil "unavailable" #f)
+                                                                                                     (let ((audit (list (list :actor (w/principal ctx))
+                                                                                                                        (list :principal (w/principal ctx))
+                                                                                                                        (list :request_id (field args :request_id))
+                                                                                                                        (list :idempotency_key (field args :idempotency_key)))))
+                                                                                                       (if dry-run
+                                                                                                           (assoc :task_id id (assoc :dry_run #t (assoc :audit audit outcome)))
+                                                                                                           (let ((after-r (w/mb-run ctx desktop (str "show " (w/sh-quote id) " --json"))))
+                                                                                                             (let ((task-after (if (field after-r :ok)
+                                                                                                                                   (let ((arows (w/json-or-nil (w/trim (field after-r :stdout)))))
+                                                                                                                                     (if (and (not (nil? arows)) (not (nil? (first arows)))) (first arows) arows))
+                                                                                                                                   nil)))
+                                                                                                               (assoc :task_id id (assoc :dry_run #f (assoc :task task-after (assoc :revision rev-j (assoc :audit audit outcome))))))))))))))))))))))))))))))))))))))))))))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; entrypoint
 
@@ -1364,6 +1510,7 @@
     ((= tool "tasks_objective") (w/tasks-objective ctx args))
     ((= tool "tasks_manifest") (w/tasks-manifest ctx args))
     ((= tool "tasks_stats") (w/tasks-stats ctx args))
+    ((= tool "tasks_move") (w/tasks-move ctx args))
     (else (w/err -32601 (str "unknown native WIT tool: " tool) nil "not_found" #f))))
 
 (defun wit/call (tool args-json ctx-json)

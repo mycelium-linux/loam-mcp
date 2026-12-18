@@ -4,7 +4,7 @@ mod loam;
 mod wit;
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -214,6 +214,9 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             {
                 native_director(&app, &headers, &request, &request_id, name).await
             }
+            Some(name) if loam_native_tool(name) => {
+                native_loam(&app, &headers, &request, &request_id, name).await
+            }
             Some(name) if wit_native_enabled(&app, name) => {
                 native_wit(&app, &headers, &request, &request_id, name).await
             }
@@ -258,6 +261,131 @@ fn wit_native_enabled(app: &App, name: &str) -> bool {
     app.wit_families.contains(&tool.family) && wit::soil_supports(name)
 }
 
+/// Tools the Rust ingress owns directly. Their catalog entry comes from WIT,
+/// their authority is checked locally from the authenticated MCP headers, and
+/// they never round-trip through the legacy Node connector.
+fn loam_native_tool(name: &str) -> bool {
+    matches!(name, "loam_images_list" | "loam_image_eval")
+}
+
+fn is_gateway_native_tool(name: &str) -> bool {
+    loam_native_tool(name) || name == "tasks_move"
+}
+
+fn local_required_scope(name: &str) -> &'static str {
+    match name {
+        "tasks_move" | "loam_image_eval" => "mcp:tasks:write",
+        _ => "mcp:read",
+    }
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+}
+
+fn header_scopes_allow(headers: &HeaderMap, scope: &str) -> bool {
+    header_str(headers, "x-mycelium-scopes")
+        .split_whitespace()
+        .any(|value| value == scope)
+}
+
+fn consent_operation_allow(consent: &Value, resource: &str, operations: &[&str]) -> bool {
+    let Some(entries) = consent.as_array() else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        entry.get("resource").and_then(Value::as_str) == Some(resource)
+            && entry
+                .get("operations")
+                .and_then(Value::as_array)
+                .is_some_and(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|operation| operations.contains(&operation))
+                })
+    })
+}
+
+fn header_consent_allows(headers: &HeaderMap, tool: &str) -> bool {
+    let raw = header_str(headers, "x-mycelium-consent").trim();
+    if raw.is_empty() {
+        return true;
+    }
+    let Ok(consent) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    match tool {
+        // Existing tasks-write consent covered update/bulk before move was
+        // projected; accepting that legacy grant avoids forcing re-consent for
+        // an operation already inside the same write scope.
+        "tasks_move" => consent_operation_allow(&consent, "tasks", &["move", "update", "bulk"]),
+        "loam_images_list" => {
+            consent_operation_allow(&consent, "vfs", &["list", "read"])
+                || consent_operation_allow(&consent, "tasks", &["list"])
+        }
+        "loam_image_eval" => {
+            consent_operation_allow(&consent, "vfs", &["write", "upload"])
+                || consent_operation_allow(&consent, "tasks", &["update", "bulk"])
+        }
+        _ => false,
+    }
+}
+
+fn local_tool_visible(headers: &HeaderMap, tool: &str) -> bool {
+    !header_str(headers, "x-mycelium-principal").trim().is_empty()
+        && header_scopes_allow(headers, local_required_scope(tool))
+        && header_consent_allows(headers, tool)
+}
+
+fn authorize_local(headers: &HeaderMap, tool: &str) -> Result<AuthEntry, Response> {
+    let principal = header_str(headers, "x-mycelium-principal").trim().to_string();
+    if principal.is_empty() {
+        return Err(json_response(
+            StatusCode::UNAUTHORIZED,
+            rpc_error(
+                Value::Null,
+                -32001,
+                "authenticated principal is required",
+                Some(json!({"tool": tool})),
+                Some("unauthorized"),
+            ),
+        ));
+    }
+    if !header_scopes_allow(headers, local_required_scope(tool)) {
+        return Err(json_response(
+            StatusCode::OK,
+            rpc_error(
+                Value::Null,
+                -32003,
+                "OAuth scope does not cover this operation",
+                Some(json!({"tool": tool, "required_scope": local_required_scope(tool)})),
+                Some("authorization"),
+            ),
+        ));
+    }
+    if !header_consent_allows(headers, tool) {
+        return Err(json_response(
+            StatusCode::OK,
+            rpc_error(
+                Value::Null,
+                -32003,
+                "operation is not covered by the approved consent",
+                Some(json!({"tool": tool, "principal": principal})),
+                Some("authorization"),
+            ),
+        ));
+    }
+    Ok(AuthEntry {
+        at: Instant::now(),
+        principal,
+        tools: vec![tool.to_string()],
+    })
+}
+
 fn is_replay_safe_tool(name: &str) -> bool {
     matches!(
         name,
@@ -274,6 +402,7 @@ fn is_replay_safe_tool(name: &str) -> bool {
             | "tasks_get"
             | "tasks_manifest"
             | "tasks_objective"
+            | "loam_images_list"
             | "vfs_list"
             | "vfs_stat"
             | "vfs_read"
@@ -419,6 +548,138 @@ fn tool_value_response(request_id: &Value, value: Value) -> Response {
             }
         }),
     )
+}
+
+fn loam_error_response(request_id: &Value, tool: &str, error: loam::LoamError) -> Response {
+    let status = match error {
+        loam::LoamError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    json_response(
+        status,
+        rpc_error(
+            request_id.clone(),
+            -32011,
+            error.to_string(),
+            Some(json!({
+                "dependency": "loam",
+                "kind": error.kind(),
+                "retryable": error.retryable(),
+                "tool": tool
+            })),
+            Some("dependency_unavailable"),
+        ),
+    )
+}
+
+async fn native_loam(
+    app: &Shared,
+    headers: &HeaderMap,
+    request: &Value,
+    request_id: &Value,
+    name: &str,
+) -> Response {
+    let args = request
+        .get("params")
+        .and_then(|params| params.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let auth = match authorize(app, headers, name).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let _image = app.image_lock.lock().await;
+    match name {
+        "loam_images_list" => match app.loam.list_images().await {
+            Ok(data) => {
+                let images = data
+                    .get("images")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let include_stopped = args
+                    .get("include_stopped")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let filtered = if include_stopped {
+                    images
+                } else {
+                    images
+                        .into_iter()
+                        .filter(|image| {
+                            image
+                                .get("state")
+                                .and_then(Value::as_str)
+                                .is_none_or(|state| state != "stopped")
+                        })
+                        .collect()
+                };
+                let count = filtered.len();
+                tool_value_response(
+                    request_id,
+                    json!({
+                        "provider": "loam",
+                        "origin": "agora-one",
+                        "images": filtered,
+                        "count": count,
+                        "default_image": app.loam.image(),
+                    }),
+                )
+            }
+            Err(error) => loam_error_response(request_id, name, error),
+        },
+        "loam_image_eval" => {
+            let source = args.get("source").and_then(Value::as_str).unwrap_or("").trim();
+            if source.is_empty() || source.len() > 32 * 1024 {
+                return json_response(
+                    StatusCode::OK,
+                    rpc_error(
+                        request_id.clone(),
+                        -32602,
+                        "source must be 1..32768 bytes",
+                        Some(json!({"tool": name})),
+                        Some("invalid"),
+                    ),
+                );
+            }
+            let image = args
+                .get("image")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| app.loam.image());
+            if image.len() > 80 {
+                return json_response(
+                    StatusCode::OK,
+                    rpc_error(
+                        request_id.clone(),
+                        -32602,
+                        "image id is bounded to 80 bytes",
+                        Some(json!({"tool": name})),
+                        Some("invalid"),
+                    ),
+                );
+            }
+            let expected = args.get("expect_generation").and_then(Value::as_u64);
+            match app
+                .loam
+                .eval_image(image, source, Some(&auth.principal), expected)
+                .await
+            {
+                Ok(result) => tool_value_response(
+                    request_id,
+                    json!({
+                        "provider": "loam",
+                        "image": image,
+                        "actor": auth.principal,
+                        "result": result,
+                    }),
+                ),
+                Err(error) => loam_error_response(request_id, name, error),
+            }
+        }
+        _ => unreachable!("native loam tool list is closed"),
+    }
 }
 
 async fn native_wit(
@@ -643,6 +904,9 @@ async fn native_director(
 }
 
 async fn authorize(app: &Shared, headers: &HeaderMap, tool: &str) -> Result<AuthEntry, Response> {
+    if is_gateway_native_tool(tool) {
+        return authorize_local(headers, tool);
+    }
     let key = header_hash(headers);
     {
         let cache = app.auth_cache.lock().await;
@@ -837,7 +1101,7 @@ fn choose_upstream(app: &Shared) -> Upstream {
         .unwrap_or_else(|| app.upstreams[0].clone())
 }
 
-fn merge_wit_catalog(app: &Shared, bytes: &Bytes) -> Vec<u8> {
+fn merge_wit_catalog(app: &Shared, headers: &HeaderMap, bytes: &Bytes) -> Vec<u8> {
     let Some(catalog) = app.wit.as_ref() else {
         return bytes.to_vec();
     };
@@ -851,16 +1115,32 @@ fn merge_wit_catalog(app: &Shared, bytes: &Bytes) -> Vec<u8> {
     else {
         return bytes.to_vec();
     };
+    let mut present = HashSet::new();
     for slot in tools.iter_mut() {
         let Some(name) = slot.get("name").and_then(Value::as_str).map(str::to_string) else {
             continue;
         };
+        present.insert(name.clone());
         let Some(tool) = catalog.tool(&name) else {
             continue;
         };
         if app.wit_families.contains(&tool.family) {
             *slot = wit::tool_entry(tool);
         }
+    }
+    // Project gateway-owned WIT tools that the legacy upstream omits (for
+    // example tasks_move when an old consent lacks the move operation, and the
+    // Loam image list/eval tools which never lived in the Node connector).
+    for tool in catalog.tools() {
+        if !app.wit_families.contains(&tool.family)
+            || present.contains(&tool.name)
+            || !is_gateway_native_tool(&tool.name)
+            || !local_tool_visible(headers, &tool.name)
+        {
+            continue;
+        }
+        tools.push(wit::tool_entry(tool));
+        present.insert(tool.name.clone());
     }
     serde_json::to_vec(&value).unwrap_or_else(|_| bytes.to_vec())
 }
@@ -900,11 +1180,11 @@ async fn proxy(
     match result {
         Ok(response) => {
             let status = response.status();
-            let headers = response.headers().clone();
+            let response_headers = response.headers().clone();
             let bytes = match response.bytes().await {
                 Ok(bytes) => {
                     if merge_catalog && status.is_success() {
-                        Bytes::from(merge_wit_catalog(app, &bytes))
+                        Bytes::from(merge_wit_catalog(app, headers, &bytes))
                     } else {
                         bytes
                     }
@@ -933,10 +1213,10 @@ async fn proxy(
             }
             let mut response = Response::new(axum::body::Body::from(bytes));
             *response.status_mut() = status;
-            copy_header(&headers, response.headers_mut(), "content-type");
-            copy_header(&headers, response.headers_mut(), "x-request-id");
-            copy_header(&headers, response.headers_mut(), "mcp-session-id");
-            copy_header(&headers, response.headers_mut(), "retry-after");
+            copy_header(&response_headers, response.headers_mut(), "content-type");
+            copy_header(&response_headers, response.headers_mut(), "x-request-id");
+            copy_header(&response_headers, response.headers_mut(), "mcp-session-id");
+            copy_header(&response_headers, response.headers_mut(), "retry-after");
             response.headers_mut().insert(
                 HeaderName::from_static("x-loam-gateway"),
                 HeaderValue::from_static(if control { "control" } else { "data" }),
