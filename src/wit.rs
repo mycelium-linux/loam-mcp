@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
 use wit_parser::{Resolve, TypeDefKind, WorldItem};
 
 #[derive(Debug, Clone)]
@@ -126,8 +126,12 @@ fn parse_function(
     // exact JSON schema remains in WIT metadata because JSON Schema constraints
     // (pattern/maximum/additionalProperties) are not expressible in WIT types.
     for param in &function.params {
-        validate_type(resolve, param.ty, 0)
-            .with_context(|| format!("WIT function {iface_name}.{} parameter {}", function.name, param.name))?;
+        validate_type(resolve, param.ty, 0).with_context(|| {
+            format!(
+                "WIT function {iface_name}.{} parameter {}",
+                function.name, param.name
+            )
+        })?;
     }
     if let Some(result) = function.result {
         validate_type(resolve, result, 0)
@@ -136,7 +140,10 @@ fn parse_function(
 
     Ok(Some(WitTool {
         name,
-        family: meta.get("family").cloned().unwrap_or_else(|| iface_name.to_string()),
+        family: meta
+            .get("family")
+            .cloned()
+            .unwrap_or_else(|| iface_name.to_string()),
         interface: meta
             .get("interface")
             .cloned()
@@ -148,7 +155,10 @@ fn parse_function(
         description,
         input_schema,
         effect: meta.get("effect").cloned().unwrap_or_else(|| "read".into()),
-        scope: meta.get("scope").cloned().unwrap_or_else(|| "mcp:read".into()),
+        scope: meta
+            .get("scope")
+            .cloned()
+            .unwrap_or_else(|| "mcp:read".into()),
         sensitive: meta.get("sensitive").map(String::as_str) == Some("true"),
         idempotent: meta.get("idempotent").map(String::as_str) == Some("true"),
         consent,
@@ -197,7 +207,20 @@ fn validate_type(resolve: &Resolve, ty: wit_parser::Type, depth: usize) -> Resul
 /// Soil adapter tools implemented in runtime/wit-projection.soil. Families
 /// outside this list stay proxied even when their WIT catalog is enabled.
 pub fn soil_supports(tool: &str) -> bool {
-    matches!(tool, "desktops_list" | "vfs_list" | "vfs_stat" | "vfs_read" | "docs_list" | "docs_read" | "sheets_read" | "tasks_list" | "tasks_get" | "tasks_objective" | "tasks_manifest")
+    matches!(
+        tool,
+        "desktops_list"
+            | "vfs_list"
+            | "vfs_stat"
+            | "vfs_read"
+            | "docs_list"
+            | "docs_read"
+            | "sheets_read"
+            | "tasks_list"
+            | "tasks_get"
+            | "tasks_objective"
+            | "tasks_manifest"
+    )
 }
 
 pub fn enabled_families(raw: &str) -> BTreeSet<String> {

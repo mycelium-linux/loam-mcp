@@ -13,7 +13,8 @@ Environment=THESEUS_ROOT=/home/ajmwagar/src/theseus-repl
 Environment=THESEUS_IMAGE_SOIL_LANG=/home/ajmwagar/.local/share/soil/bin/soil-lang
 Environment=THESEUS_IMAGE_INFERENCE_CONFIG=/home/ajmwagar/.config/theseus/inference.toml
 Environment=THESEUS_IMAGE_INFERENCE_PROFILE=opencode-go
-ExecStart=/home/ajmwagar/.local/bin/loamd-gateway serve --socket /home/ajmwagar/.local/share/loam/loamd.sock --root /home/ajmwagar/.local/share/fungos/commands --image-runtime /home/ajmwagar/work/mcp-gateway-loam-1214/gateway/runtime/soil-image-theseus.py --no-publish-leases --log-dir /home/ajmwagar/.local/state/loam/logs
+Environment=LOAM_IMAGE_WIT_SOIL=/home/ajmwagar/work/mcp-gateway-loam-1214/gateway/runtime/wit-projection.soil
+ExecStart=/home/ajmwagar/.local/bin/loamd-gateway serve --socket /home/ajmwagar/.local/share/loam/loamd.sock --root /home/ajmwagar/.local/share/fungos/commands --image-runtime /home/ajmwagar/work/mcp-gateway-loam-1214/gateway/target/release/mcp-image-runtime --no-publish-leases --log-dir /home/ajmwagar/.local/state/loam/logs
 ExecStartPost=/home/ajmwagar/work/mcp-gateway-loam-1214/gateway/scripts/ensure-theseus-image.sh
 Restart=always
 RestartSec=1

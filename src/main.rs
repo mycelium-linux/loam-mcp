@@ -3,8 +3,8 @@ mod directors;
 mod loam;
 mod wit;
 
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -96,7 +96,10 @@ async fn main() -> anyhow::Result<()> {
             down_until: Arc::new(Mutex::new(None)),
         })
         .collect::<Vec<_>>();
-    let data_permits = cfg.max_concurrency.saturating_sub(cfg.control_reserve).max(1);
+    let data_permits = cfg
+        .max_concurrency
+        .saturating_sub(cfg.control_reserve)
+        .max(1);
     let wit_families = wit::enabled_families(&cfg.wit_families);
     let wit = if wit_families.is_empty() {
         None
@@ -113,11 +116,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let app = Arc::new(App {
-        loam: LoamClient::new(
-            cfg.socket.clone(),
-            cfg.image.clone(),
-            cfg.eval_timeout,
-        ),
+        loam: LoamClient::new(cfg.socket.clone(), cfg.image.clone(), cfg.eval_timeout),
         director_cache: DirectorCache::new(cfg.director_cache),
         control_sem: Arc::new(Semaphore::new(cfg.max_concurrency)),
         data_sem: Arc::new(Semaphore::new(data_permits)),
@@ -220,7 +219,10 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             }
             _ => {
                 let response = proxy(&app, &headers, &body, control, false, replay_safe).await;
-                if tool.map(|name| name.starts_with("directors_")).unwrap_or(false) {
+                if tool
+                    .map(|name| name.starts_with("directors_"))
+                    .unwrap_or(false)
+                {
                     app.director_cache.invalidate().await;
                 }
                 app.wit_cache.lock().await.clear();
@@ -234,7 +236,10 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
     response
 }
 
-async fn acquire(app: Shared, control: bool) -> Result<tokio::sync::OwnedSemaphorePermit, TryAcquireError> {
+async fn acquire(
+    app: Shared,
+    control: bool,
+) -> Result<tokio::sync::OwnedSemaphorePermit, TryAcquireError> {
     let sem = if control {
         app.control_sem.clone()
     } else {
@@ -545,12 +550,24 @@ async fn native_director(
     let _image = app.image_lock.lock().await;
     let result = match name {
         "directors_list" => {
-            directors::directors_list(&args, &auth.principal, &allowed, &app.loam, &app.director_cache)
-                .await
+            directors::directors_list(
+                &args,
+                &auth.principal,
+                &allowed,
+                &app.loam,
+                &app.director_cache,
+            )
+            .await
         }
         "directors_get" => {
-            directors::directors_get(&args, &auth.principal, &allowed, &app.loam, &app.director_cache)
-                .await
+            directors::directors_get(
+                &args,
+                &auth.principal,
+                &allowed,
+                &app.loam,
+                &app.director_cache,
+            )
+            .await
         }
         "directors_inspect" => {
             directors::directors_inspect(
@@ -604,14 +621,22 @@ async fn native_director(
                         map.insert("retryable".into(), json!(error.retryable));
                         Value::Object(map)
                     }
-                    other => json!({"kind": error.kind, "retryable": error.retryable, "detail": other}),
+                    other => {
+                        json!({"kind": error.kind, "retryable": error.retryable, "detail": other})
+                    }
                 }
             } else {
                 error.data
             };
             json_response(
                 status,
-                rpc_error(request_id.clone(), error.code, error.message, Some(data), Some(error.kind)),
+                rpc_error(
+                    request_id.clone(),
+                    error.code,
+                    error.message,
+                    Some(data),
+                    Some(error.kind),
+                ),
             )
         }
     }
@@ -622,7 +647,9 @@ async fn authorize(app: &Shared, headers: &HeaderMap, tool: &str) -> Result<Auth
     {
         let cache = app.auth_cache.lock().await;
         if let Some(entry) = cache.get(&key) {
-            if entry.at.elapsed() < app.cfg.auth_cache && entry.tools.iter().any(|name| name == tool) {
+            if entry.at.elapsed() < app.cfg.auth_cache
+                && entry.tools.iter().any(|name| name == tool)
+            {
                 return Ok(entry.clone());
             }
         }
@@ -728,7 +755,6 @@ async fn authorize(app: &Shared, headers: &HeaderMap, tool: &str) -> Result<Auth
     app.auth_cache.lock().await.insert(key, entry.clone());
     Ok(entry)
 }
-
 
 fn header_hash(headers: &HeaderMap) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -901,7 +927,8 @@ async fn proxy(
                 app.metrics.upstream_errors.fetch_add(1, Ordering::Relaxed);
                 if status.is_server_error() {
                     upstream.failures.fetch_add(1, Ordering::Relaxed);
-                    *upstream.down_until.lock().await = Some(Instant::now() + Duration::from_secs(2));
+                    *upstream.down_until.lock().await =
+                        Some(Instant::now() + Duration::from_secs(2));
                 }
             }
             let mut response = Response::new(axum::body::Body::from(bytes));
@@ -939,11 +966,7 @@ async fn proxy(
     }
 }
 
-fn copy_header(
-    from: &HeaderMap,
-    to: &mut HeaderMap,
-    name: &'static str,
-) {
+fn copy_header(from: &HeaderMap, to: &mut HeaderMap, name: &'static str) {
     if let Some(value) = from.get(name) {
         if let Ok(value) = HeaderValue::from_bytes(value.as_bytes()) {
             to.insert(HeaderName::from_static(name), value);

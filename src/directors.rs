@@ -207,11 +207,14 @@ pub fn normalize_director(value: &str) -> Result<(String, String), ToolError> {
     let sprint = raw.strip_prefix("director:").unwrap_or(raw).to_string();
     let valid = !sprint.is_empty()
         && sprint.len() <= 200
-        && sprint
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ':' | '.' | '_' | '@' | '/' | '-'));
+        && sprint.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, ':' | '.' | '_' | '@' | '/' | '-')
+        });
     if !valid {
-        return Err(ToolError::invalid("invalid director_id", json!({"director_id": value})));
+        return Err(ToolError::invalid(
+            "invalid director_id",
+            json!({"director_id": value}),
+        ));
     }
     Ok((format!("director:{sprint}"), sprint))
 }
@@ -310,7 +313,13 @@ fn lane_summary(lane: &Value) -> Value {
     })
 }
 
-fn list_integer(args: &Value, name: &str, default: usize, min: usize, max: usize) -> Result<usize, ToolError> {
+fn list_integer(
+    args: &Value,
+    name: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, ToolError> {
     let Some(value) = args.get(name) else {
         return Ok(default);
     };

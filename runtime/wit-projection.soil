@@ -1156,6 +1156,7 @@
                                            "--limit " (str (w/min fetch-limit 200)))
                                       (str (if (not (nil? requested)) (str "--project " (w/sh-quote requested) " ") "")
                                            (if (or ready (= kind "native")) (if ready "ready " "list ") "list ")
+                                           (if allflag "--all " "")
                                            (if (= kind "records") "--json " "--json ")
                                            "--limit " (str fetch-limit)))))
                             (let ((r (w/mb-run ctx desktop cmd)))

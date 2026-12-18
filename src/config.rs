@@ -85,8 +85,9 @@ impl Config {
             ),
             native,
             principals_json: env::var("MYCELIUM_MCP_PRINCIPALS").unwrap_or_default(),
-            wit_dir: env::var("LOAM_GATEWAY_WIT_DIR")
-                .unwrap_or_else(|_| "/home/ajmwagar/work/mcp-gateway-loam-1214/gateway/wit/mcp-tools".to_string()),
+            wit_dir: env::var("LOAM_GATEWAY_WIT_DIR").unwrap_or_else(|_| {
+                "/home/ajmwagar/work/mcp-gateway-loam-1214/gateway/wit/mcp-tools".to_string()
+            }),
             wit_families: env::var("LOAM_GATEWAY_WIT_FAMILIES").unwrap_or_default(),
             wit_catalog: env::var("LOAM_GATEWAY_WIT_CATALOG")
                 .map(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"))

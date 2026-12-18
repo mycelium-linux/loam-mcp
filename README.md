@@ -23,9 +23,12 @@ and the principal's Director allowlist is enforced in the gateway.
 ## Layout
 
 - `src/` — gateway (`config.rs`, `loam.rs`, `directors.rs`, `main.rs`).
-- `runtime/soil-image-theseus.py` — transport adapter for loamd's external
-  image protocol. Starts the canonical Soil interpreter once with the harness
-  preloaded; it is not a second evaluator.
+- `src/bin/mcp-image-runtime.rs` — native Rust transport runtime for loamd's
+  external image protocol. Starts the canonical Soil interpreter once with the
+  harness preloaded, loads `runtime/wit-projection.soil`, and restarts/reloads
+  the child on exit. It is not a second evaluator.
+- `legacy/soil-image-theseus.py` — retired Python transport kept only for
+  provenance/rollback reference; it is not deployed or required.
 - `deploy/` — image Spore manifest, gateway env, systemd units.
 - `scripts/` — cutover, one-step rollback, shadow launcher, fallback backend,
   image ensure.
