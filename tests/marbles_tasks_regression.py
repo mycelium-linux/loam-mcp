@@ -60,7 +60,11 @@ def main():
         assert p1["next_cursor"], p1
         p2, rid2, ms2, _ = rpc("tasks_list", {"desktop": "fpl", "limit": 2, "cursor": p1["next_cursor"]})
         assert p2["cursor"]["offset"] == 2 and p2["tasks"] and "error" not in p2, p2
+        p3, rid3, ms3, _ = rpc("tasks_list", {"desktop": "fpl", "limit": 2, "cursor": p2["next_cursor"]})
+        assert p3["cursor"]["offset"] == 4 and p3["tasks"] and "error" not in p3, p3
+        assert not ({t["id"] for t in p1["tasks"]} & {t["id"] for t in p2["tasks"]})
         r1.append(("page2", rid2, ms2, len(p2["tasks"])))
+        r1.append(("page3", rid3, ms3, len(p3["tasks"])))
         # all=true must include the closed-capable list, matching mb list --all
         allp, rid, ms, _ = rpc("tasks_list", {"desktop": "fpl", "all": True, "limit": 20})
         expect_all = mb("list", "--all", "--json", "--limit", "21")[:20]
@@ -81,6 +85,12 @@ def main():
         ready, rid, ms, _ = rpc("tasks_list", {"desktop": "fpl", "ready": True, "limit": 20})
         assert task_ids(ready["tasks"]) == task_ids(mb("ready", "--limit", "21", "--json")[:20]), ready
         r1.append(("ready", rid, ms, len(ready["tasks"])))
+        # closed semantics: status=closed must return only closed rows (--all applied)
+        closed, rid, ms, _ = rpc("tasks_list", {"desktop": "fpl", "status": "closed", "limit": 20})
+        expect_closed = mb("search", "--status", "closed", "--all", "--limit", "200", "--json")
+        assert task_ids(closed["tasks"]) == task_ids(expect_closed[:20]), closed
+        assert all(t.get("status") == "closed" for t in closed["tasks"]), closed
+        r1.append(("closed", rid, ms, len(closed["tasks"]), closed["total_fetched"]))
         blocked, rid, ms, _ = rpc("tasks_list", {"desktop": "fpl", "blocked": True, "limit": 20})
         expect_blocked = mb("search", "--blocked", "--limit", "200", "--json")
         assert task_ids(blocked["tasks"]) == task_ids(expect_blocked[:20]), blocked
