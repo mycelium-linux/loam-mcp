@@ -3361,7 +3361,9 @@
   (if (or (nil? origins) (= (w/count origins) 0))
       (list (list :ok #t) (list :rows rows) (list :states states) (list :meta meta))
       (let ((o (first origins)))
-        (let ((res (w/acp-call ctx o "session/list" (list) 4000)))
+        ;; Bound each origin probe so an unreachable ACP peer cannot hold the
+        ;; image evaluation lock and head-of-line block live-image RPCs.
+        (let ((res (w/acp-call ctx o "session/list" (list) 2)))
           (if (w/err? res)
               (if first?
                   res
