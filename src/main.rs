@@ -65,7 +65,6 @@ struct App {
     control_sem: Arc<Semaphore>,
     data_sem: Arc<Semaphore>,
     data_permits: usize,
-    image_lock: Arc<Mutex<()>>,
     auth_cache: Arc<Mutex<HashMap<u64, AuthEntry>>>,
     metrics: Arc<Metrics>,
     wit: Option<Arc<wit::WitCatalog>>,
@@ -129,7 +128,6 @@ async fn main() -> anyhow::Result<()> {
         control_sem: Arc::new(Semaphore::new(cfg.max_concurrency)),
         data_sem: Arc::new(Semaphore::new(data_permits)),
         data_permits,
-        image_lock: Arc::new(Mutex::new(())),
         auth_cache: Arc::new(Mutex::new(HashMap::new())),
         metrics: Arc::new(Metrics::default()),
         http,
@@ -1837,7 +1835,6 @@ async fn native_loam(
             if let Err(message) = validate_loam_image_path(path) {
                 return loam_invalid_params(request_id, name, message);
             }
-            let _image = app.image_lock.lock().await;
             let source = format!("(json-encode (codemode/read-file {}))", soil_string(path));
             match app
                 .loam
@@ -1898,7 +1895,6 @@ async fn native_loam(
             if content.len() > 32768 {
                 return loam_invalid_params(request_id, name, "content is bounded to 32768 bytes");
             }
-            let _image = app.image_lock.lock().await;
             let source = format!(
                 "(let ((r (codemode/write-file {} {}))) (if (ok? r) (json-encode (list (list :ok #t) (list :path {}) (list :bytes {}))) (str \"Error: \" r)))",
                 soil_string(path),
@@ -1974,7 +1970,6 @@ async fn native_loam(
                 Ok(image) => image,
                 Err(message) => return loam_invalid_params(request_id, name, message),
             };
-            let _image = app.image_lock.lock().await;
             let expected = args.get("expect_generation").and_then(Value::as_u64);
             match app
                 .loam
@@ -2127,7 +2122,6 @@ async fn native_wit(
         soil_string(&args_json),
         soil_string(&ctx_json)
     );
-    let _image = app.image_lock.lock().await;
     let result = app.loam.eval(&source).await;
     match result {
         Ok(value) => {
@@ -2212,7 +2206,6 @@ async fn native_director(
     let allowed = directors::allowed_directors(&app.cfg.principals_json, &auth.principal);
     // The image protocol serializes one evaluation at a time. Keep that truth
     // explicit instead of letting callers interleave writes on one stdin.
-    let _image = app.image_lock.lock().await;
     let result = match name {
         "directors_list" => {
             directors::directors_list(
