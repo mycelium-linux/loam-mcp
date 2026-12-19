@@ -1090,7 +1090,7 @@ fn local_initialize(request_id: &Value) -> Response {
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {"listChanged": true}, "resources": {"subscribe": false, "listChanged": false}},
-                "serverInfo": {"name": "mycelium-mcp", "version": "0.1.0"},
+                "serverInfo": {"name": "loam-mcp", "version": "0.1.0"},
                 "instructions": "Use agents_* for Mycelium sessions, tasks_* for bounded task state, providers_* and journals_* for native capabilities, and tasks_manifest for the exported command contract."
             }
         }),

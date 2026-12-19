@@ -1,6 +1,6 @@
 // Generated from an MCP tools/list snapshot by scripts/gen-wit-contracts.py.
 // WIT is the contract source; the gateway derives the MCP catalog from this file.
-package fpl:mcp-tools@0.1.0;
+package loam:mcp@0.1.0;
 
 interface types {
   type json-string = string;

@@ -100,7 +100,7 @@ def main():
     out = []
     out.append("// Generated from an MCP tools/list snapshot by scripts/gen-wit-contracts.py.")
     out.append("// WIT is the contract source; the gateway derives the MCP catalog from this file.")
-    out.append("package fpl:mcp-tools@0.1.0;")
+    out.append("package loam:mcp@0.1.0;")
     out.append("")
     out.append("interface types {")
     out.append("  type json-string = string;")
