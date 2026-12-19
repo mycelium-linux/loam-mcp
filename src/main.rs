@@ -1,6 +1,7 @@
 mod config;
 mod directors;
 mod loam;
+mod spores;
 mod wit;
 
 use std::collections::hash_map::DefaultHasher;
@@ -71,6 +72,7 @@ struct App {
     wit_families: std::collections::BTreeSet<String>,
     wit_cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
     external_catalog: Arc<Mutex<ExternalCatalog>>,
+    installed: Arc<Mutex<spores::InstalledCatalog>>,
 }
 
 type Shared = Arc<App>;
@@ -122,6 +124,24 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     };
+    let installed_catalog = if cfg.installed_wit_enabled {
+        let roots: Vec<std::path::PathBuf> = cfg
+            .installed_spore_roots
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+        let catalog = spores::scan(&roots);
+        info!(
+            roots = ?cfg.installed_spore_roots,
+            tools = catalog.tools.len(),
+            packages = catalog.packages.len(),
+            errors = catalog.errors.len(),
+            "loaded installed Spore WIT projection catalog"
+        );
+        catalog
+    } else {
+        spores::InstalledCatalog::default()
+    };
     let app = Arc::new(App {
         loam: LoamClient::new(cfg.socket.clone(), cfg.image.clone(), cfg.eval_timeout),
         director_cache: DirectorCache::new(cfg.director_cache),
@@ -137,6 +157,7 @@ async fn main() -> anyhow::Result<()> {
         wit_families,
         wit_cache: Arc::new(Mutex::new(HashMap::new())),
         external_catalog: Arc::new(Mutex::new(ExternalCatalog::default())),
+        installed: Arc::new(Mutex::new(installed_catalog)),
     });
 
     if std::env::var("MYCELIUM_MCP_LOCAL_TOKEN")
@@ -269,9 +290,23 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
                 native_loam(&app, &headers, &request, &request_id, name).await
             }
             Some(name) if wit_native_enabled(&app, name) => {
-                native_wit(&app, &headers, &request, &request_id, name).await
+                if let Some(response) =
+                    dynamic_tool_call(&app, &headers, &request, &request_id, name).await
+                {
+                    response
+                } else {
+                    native_wit(&app, &headers, &request, &request_id, name).await
+                }
             }
-            Some(name) => external_tool_call(&app, &headers, &request, &request_id, name).await,
+            Some(name) => {
+                if let Some(response) =
+                    dynamic_tool_call(&app, &headers, &request, &request_id, name).await
+                {
+                    response
+                } else {
+                    external_tool_call(&app, &headers, &request, &request_id, name).await
+                }
+            }
             None => json_response(
                 StatusCode::OK,
                 rpc_error(
@@ -431,9 +466,53 @@ fn required_scope_for_tool(name: &str) -> &'static str {
         | "tasks_close" => "mcp:write",
         _ => match tool_consent(name) {
             Some((_, _, "write" | "sensitive")) => "mcp:write",
-            _ => "mcp:read",
+            Some(_) => "mcp:read",
+            None => {
+                if tool_name_is_write(name) {
+                    "mcp:write"
+                } else {
+                    "mcp:read"
+                }
+            }
         },
     }
+}
+
+fn tool_name_is_write(name: &str) -> bool {
+    name.split('_').any(|token| {
+        matches!(
+            token,
+            "create"
+                | "update"
+                | "delete"
+                | "remove"
+                | "edit"
+                | "write"
+                | "upload"
+                | "mkdir"
+                | "move"
+                | "claim"
+                | "touch"
+                | "release"
+                | "close"
+                | "bulk"
+                | "propose"
+                | "dependency"
+                | "exec"
+                | "run"
+                | "start"
+                | "stop"
+                | "attach"
+                | "commit"
+                | "push"
+                | "open"
+                | "select"
+                | "invoke"
+                | "send"
+                | "interrupt"
+                | "dispatch"
+        )
+    })
 }
 
 fn scope_satisfies(available: &str, required: &str) -> bool {
@@ -507,9 +586,26 @@ fn header_consent_allows(headers: &HeaderMap, tool: &str) -> bool {
             Some((resource, operation, _)) => {
                 consent_operation_allow(&consent, resource, &[operation])
             }
-            None => false,
+            None => {
+                let (resource, operation) = tool
+                    .split_once('_')
+                    .unwrap_or((tool, "call"));
+                consent_operation_allow(&consent, resource, &[operation, "*"])
+                    || !consent_has_resource(&consent, resource)
+            }
         },
     }
+}
+
+fn consent_has_resource(consent: &Value, resource: &str) -> bool {
+    consent
+        .as_array()
+        .map(|entries| {
+            entries.iter().any(|entry| {
+                entry.get("resource").and_then(Value::as_str) == Some(resource)
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn make_auth_entry(principal: String, tool: &str) -> AuthEntry {
@@ -1205,15 +1301,250 @@ fn extra_tool_entries() -> Vec<(&'static str, &'static str, Value)> {
     ]
 }
 
+async fn refresh_installed_catalog(app: &Shared) {
+    if !app.cfg.installed_wit_enabled {
+        return;
+    }
+    {
+        let guard = app.installed.lock().await;
+        if !guard.is_stale(app.cfg.installed_wit_cache) {
+            return;
+        }
+    }
+    let roots: Vec<std::path::PathBuf> = app
+        .cfg
+        .installed_spore_roots
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect();
+    let catalog = tokio::task::spawn_blocking(move || spores::scan(&roots))
+        .await
+        .unwrap_or_default();
+    let mut guard = app.installed.lock().await;
+    if guard.is_stale(app.cfg.installed_wit_cache) {
+        *guard = catalog;
+    }
+}
+
+async fn installed_tools(app: &Shared) -> Vec<spores::InstalledTool> {
+    refresh_installed_catalog(app).await;
+    let guard = app.installed.lock().await;
+    guard.tools().cloned().collect()
+}
+
+async fn installed_tool(app: &Shared, name: &str) -> Option<spores::InstalledTool> {
+    refresh_installed_catalog(app).await;
+    let guard = app.installed.lock().await;
+    guard.tool(name).cloned()
+}
+
+fn tool_error_response(request_id: &Value, message: &str) -> Response {
+    json_response(
+        StatusCode::OK,
+        json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {
+                "content": [{"type": "text", "text": message}],
+                "isError": true
+            }
+        }),
+    )
+}
+
+fn normalize_provider_result(value: Value) -> Value {
+    if let Some(object) = value.as_object() {
+        if object.len() == 1 {
+            if let Some(Value::String(text)) = object.get("ok") {
+                return serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.clone()));
+            }
+        }
+    }
+    value
+}
+
+fn task_project_scope(principal: &str) -> Option<Vec<String>> {
+    if principal.is_empty() {
+        return None;
+    }
+    if let Ok(raw) = std::env::var("MYCELIUM_MCP_PRINCIPALS") {
+        if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+            if let Some(entry) = value.get(principal) {
+                match entry.get("tasks") {
+                    Some(Value::String(value)) if value == "*" => return None,
+                    Some(Value::Array(items)) => {
+                        return Some(
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect(),
+                        )
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    match std::env::var("MYCELIUM_MCP_TASK_PROJECTS") {
+        Ok(value) if value.trim() == "*" || value.trim().is_empty() => None,
+        Ok(value) => Some(
+            value
+                .split(',')
+                .map(|item| item.trim().to_string())
+                .filter(|item| !item.is_empty())
+                .collect(),
+        ),
+        Err(_) => None,
+    }
+}
+
+async fn dynamic_tool_call(
+    app: &Shared,
+    headers: &HeaderMap,
+    request: &Value,
+    request_id: &Value,
+    name: &str,
+) -> Option<Response> {
+    if !app.cfg.installed_wit_enabled {
+        return None;
+    }
+    let Some(tool) = installed_tool(app, name).await else {
+        return None;
+    };
+    if let Err(response) = authorize_local(headers, name) {
+        return Some(response);
+    }
+    let arguments = request
+        .get("params")
+        .and_then(|params| params.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut command = tokio::process::Command::new(&app.cfg.provider_call_bin);
+    for root in &app.cfg.installed_spore_roots {
+        command.arg("--root").arg(root);
+    }
+    if name.starts_with("tasks_") {
+        let principal = header_str(headers, "x-mycelium-principal").trim();
+        if !principal.is_empty() {
+            command.arg("--env").arg(format!("TASK_PRINCIPAL={principal}"));
+        }
+        if let Some(allowed) = task_project_scope(principal) {
+            command
+                .arg("--env")
+                .arg(format!("TASK_PROJECTS={}", allowed.join(",")));
+        }
+    }
+    command
+        .arg("--interface")
+        .arg(&tool.interface)
+        .arg("--function")
+        .arg(&tool.function)
+        .arg("--args")
+        .arg(arguments.to_string())
+        .arg("--timeout-ms")
+        .arg(app.cfg.eval_timeout.as_millis().min(120_000).to_string())
+        .kill_on_drop(true);
+    if tool.needs_records {
+        if let Some(root) = &app.cfg.records_root {
+            command.arg("--records-root").arg(root);
+            command.arg("--env").arg(format!("RECORDS_ROOT={root}"));
+        }
+        if let Some(book) = &app.cfg.records_book {
+            command.arg("--book").arg(book);
+            command.arg("--env").arg(format!("RECORDS_BOOK={book}"));
+        }
+        command.arg("--collection").arg(&app.cfg.records_collection);
+        command
+            .arg("--env")
+            .arg(format!("RECORDS_COLLECTION={}", app.cfg.records_collection));
+    }
+    if tool.needs_vfs {
+        if let Some(root) = &app.cfg.vfs_root {
+            command.arg("--vfs-root").arg(root);
+        }
+    }
+    let output = match tokio::time::timeout(
+        app.cfg.eval_timeout + Duration::from_secs(10),
+        command.output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            return Some(tool_error_response(
+                request_id,
+                &format!("installed Spore provider call failed to start: {error}"),
+            ))
+        }
+        Err(_) => {
+            return Some(tool_error_response(
+                request_id,
+                &format!("installed Spore provider call timed out: {}", tool.name),
+            ))
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let mut value: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(_) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Some(tool_error_response(
+                request_id,
+                &format!(
+                    "installed Spore provider returned no JSON result: {}",
+                    stderr.chars().take(500).collect::<String>()
+                ),
+            ));
+        }
+    };
+    if value.get("ok").and_then(Value::as_bool) == Some(false) {
+        let message = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("installed Spore provider refused the call");
+        return Some(tool_error_response(request_id, message));
+    }
+    value = value.get("result").cloned().unwrap_or(Value::Null);
+    value = normalize_provider_result(value);
+    if let Some(object) = value.as_object() {
+        if object.len() == 1 {
+            if let Some(Value::String(text)) = object.get("ok") {
+                value = serde_json::from_str::<Value>(text)
+                    .unwrap_or_else(|_| Value::String(text.clone()));
+            }
+        }
+    }
+    Some(tool_value_response(request_id, value))
+}
+
 async fn local_tools_list(app: &Shared, headers: &HeaderMap, request_id: &Value) -> Response {
     if let Some(resp) = identity_gate(headers) {
         return resp;
     }
     let mut tools = Vec::new();
     let mut seen = HashSet::new();
+    for tool in installed_tools(app).await {
+        if local_tool_visible(headers, &tool.name) {
+            tools.push(json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.input_schema,
+            }));
+            seen.insert(tool.name);
+        }
+    }
     if let Some(catalog) = app.wit.as_ref() {
         for tool in catalog.tools() {
             if !app.wit_families.contains(&tool.family) {
+                continue;
+            }
+            if seen.contains(&tool.name) {
                 continue;
             }
             if local_tool_visible(headers, &tool.name) {

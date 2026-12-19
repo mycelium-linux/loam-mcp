@@ -21,6 +21,14 @@ pub struct Config {
     pub wit_cache: Duration,
     pub external_mcp_urls: Vec<String>,
     pub external_mcp_cache: Duration,
+    pub installed_spore_roots: Vec<String>,
+    pub installed_wit_enabled: bool,
+    pub installed_wit_cache: Duration,
+    pub provider_call_bin: String,
+    pub records_root: Option<String>,
+    pub records_book: Option<String>,
+    pub records_collection: String,
+    pub vfs_root: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,7 +144,71 @@ impl Config {
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(15_000),
             ),
+            installed_spore_roots: installed_roots(),
+            installed_wit_enabled: env::var("LOAM_GATEWAY_INSTALLED_WIT")
+                .map(|value| !matches!(value.trim(), "0" | "false" | "no" | "off"))
+                .unwrap_or(true),
+            installed_wit_cache: Duration::from_millis(
+                env::var("LOAM_GATEWAY_INSTALLED_WIT_CACHE_MS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(2_000),
+            ),
+            provider_call_bin: env::var("LOAM_GATEWAY_PROVIDER_CALL_BIN")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| {
+                    home_path(".local/bin/loam-provider-call").display().to_string()
+                }),
+            records_root: env::var("LOAM_GATEWAY_RECORDS_ROOT")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    let path = home_path(".local/share/fungos/records");
+                    path.is_dir().then(|| path.display().to_string())
+                }),
+            records_book: env::var("LOAM_GATEWAY_RECORDS_BOOK")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| env::var("MYCELIUM_DIRECTOR_BOOK").ok().filter(|value| !value.trim().is_empty())),
+            records_collection: env::var("LOAM_GATEWAY_RECORDS_COLLECTION")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "marbles".to_string()),
+            vfs_root: env::var("LOAM_GATEWAY_VFS_ROOT")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    let path = home_path(".local/share/theseus/vfs");
+                    path.is_dir().then(|| path.display().to_string())
+                }),
         }
+    }
+}
+
+fn home_path(relative: &str) -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default()
+        .join(relative)
+}
+
+fn installed_roots() -> Vec<String> {
+    if let Ok(raw) = env::var("LOAM_GATEWAY_INSTALLED_SPORE_ROOTS") {
+        let roots: Vec<String> = raw
+            .split(',')
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect();
+        if !roots.is_empty() {
+            return roots;
+        }
+    }
+    let default = home_path(".local/share/fungos/spores");
+    if default.is_dir() {
+        vec![default.display().to_string()]
+    } else {
+        Vec::new()
     }
 }
 
