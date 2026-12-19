@@ -149,7 +149,26 @@ impl LoamClient {
 
     /// List every image record owned by the loamd supervisor.
     pub async fn list_images(&self) -> Result<Value, LoamError> {
-        let response = tokio::time::timeout(self.timeout, self.request(&json!({"op": "image-list"})))
+        let response =
+            tokio::time::timeout(self.timeout, self.request(&json!({"op": "image-list"})))
+                .await
+                .map_err(|_| LoamError::Timeout)??;
+        if !response.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(LoamError::Remote(
+                response
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("loamd returned an error")
+                    .to_string(),
+            ));
+        }
+        Ok(response.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Read one named live image's view and runtime status from loamd.
+    pub async fn status_image(&self, image: &str) -> Result<Value, LoamError> {
+        let request = json!({"op": "image-status", "id": image});
+        let response = tokio::time::timeout(self.timeout, self.request(&request))
             .await
             .map_err(|_| LoamError::Timeout)??;
         if !response.get("ok").and_then(Value::as_bool).unwrap_or(false) {
@@ -161,7 +180,10 @@ impl LoamClient {
                     .to_string(),
             ));
         }
-        Ok(response.get("data").cloned().unwrap_or(Value::Null))
+        response
+            .get("data")
+            .cloned()
+            .ok_or_else(|| LoamError::Shape("missing data".into()))
     }
 
     /// Evaluate one form in a named live image. Unlike `eval`, the image can be

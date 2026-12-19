@@ -117,6 +117,29 @@ python3 tests/wit_parity.py      # WIT catalog + per-tool parity vs connector
 python3 bench/wit_bench.py       # p50/p95 per migrated tool (cold + warm)
 ```
 
+## Live image REPL and codemode over MCP
+
+The `loam` family exposes direct, dispatch-free access to live Soil images held
+by `loamd`:
+
+- `loam_images_list` — list live images and their roots/principal context.
+- `loam_image_attach` — attach to (inspect) one live image and return its view,
+  runtime status, loaded sources, and available REPL/codemode helpers. Attachment
+  is stateless because the image keeps running in `loamd`.
+- `loam_image_read` — read a relative workspace file through the image's
+  `codemode/read-file` helper.
+- `loam_image_edit` — write a relative workspace file live through the image's
+  `codemode/write-file` helper; returns image, path, byte count, and actor.
+- `loam_image_eval` — evaluate one bounded Soil form in the persistent image
+  REPL/codemode session. State and definitions persist; helpers include
+  `codemode/read-file`, `codemode/write-file`, `codemode/exec`, `codemode/reload`,
+  `codemode/list-artifacts`, and `codemode/done`.
+
+All five tools authorize against the caller's OAuth scopes and approved consent:
+attach/list/read are read operations, while edit/eval require write consent.
+Paths are relative to the image workspace and refuse parent traversal. These
+calls go straight to the image through `loamd`; no agent dispatch is needed.
+
 Remaining proxied paths are explicit: mutating tools (idempotency/sensitive/
 write gates), agents/providers/journals families (signed delegation and fleet
 state), and vfs transfer/media tools. The Soil image is still hosted through

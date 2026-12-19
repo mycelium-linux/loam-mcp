@@ -317,7 +317,14 @@ fn wit_native_enabled(app: &App, name: &str) -> bool {
 /// their authority is checked locally from the authenticated MCP headers, and
 /// they never round-trip through the legacy Node connector.
 fn loam_native_tool(name: &str) -> bool {
-    matches!(name, "loam_images_list" | "loam_image_eval")
+    matches!(
+        name,
+        "loam_images_list"
+            | "loam_image_attach"
+            | "loam_image_read"
+            | "loam_image_edit"
+            | "loam_image_eval"
+    )
 }
 
 fn is_gateway_native_tool(name: &str) -> bool {
@@ -391,8 +398,9 @@ fn tool_consent(name: &str) -> Option<(&'static str, &'static str, &'static str)
         "journals_edit" => Some(("journals", "edit", "write")),
         "journals_run" => Some(("journals", "run", "write")),
         "journals_cancel" => Some(("journals", "cancel", "write")),
-        "loam_images_list" => Some(("vfs", "list", "read")),
-        "loam_image_eval" => Some(("vfs", "write", "write")),
+        "loam_images_list" | "loam_image_attach" => Some(("vfs", "list", "read")),
+        "loam_image_read" => Some(("vfs", "read", "read")),
+        "loam_image_edit" | "loam_image_eval" => Some(("vfs", "write", "write")),
         _ => None,
     }
 }
@@ -466,11 +474,15 @@ fn header_consent_allows(headers: &HeaderMap, tool: &str) -> bool {
     };
     match tool {
         "tasks_move" => consent_operation_allow(&consent, "tasks", &["move", "update", "bulk"]),
-        "loam_images_list" => {
+        "loam_images_list" | "loam_image_attach" => {
             consent_operation_allow(&consent, "vfs", &["list", "read"])
                 || consent_operation_allow(&consent, "tasks", &["list"])
         }
-        "loam_image_eval" => {
+        "loam_image_read" => {
+            consent_operation_allow(&consent, "vfs", &["read", "list"])
+                || consent_operation_allow(&consent, "tasks", &["get", "list"])
+        }
+        "loam_image_edit" | "loam_image_eval" => {
             consent_operation_allow(&consent, "vfs", &["write", "upload"])
                 || consent_operation_allow(&consent, "tasks", &["update", "bulk"])
         }
@@ -1112,6 +1124,8 @@ fn is_replay_safe_tool(name: &str) -> bool {
             | "tasks_manifest"
             | "tasks_objective"
             | "loam_images_list"
+            | "loam_image_attach"
+            | "loam_image_read"
             | "vfs_list"
             | "vfs_stat"
             | "vfs_read"
@@ -1398,6 +1412,61 @@ fn loam_error_response(request_id: &Value, tool: &str, error: loam::LoamError) -
     )
 }
 
+fn loam_invalid_params(request_id: &Value, tool: &str, message: &str) -> Response {
+    json_response(
+        StatusCode::OK,
+        rpc_error(
+            request_id.clone(),
+            -32602,
+            message,
+            Some(json!({"tool": tool})),
+            Some("invalid"),
+        ),
+    )
+}
+
+fn loam_image_id<'a>(args: &'a Value, default: &'a str) -> Result<&'a str, &'static str> {
+    let image = args
+        .get("image")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(default);
+    if image.len() > 80 {
+        return Err("image id is bounded to 80 bytes");
+    }
+    Ok(image)
+}
+
+fn validate_loam_image_path(path: &str) -> Result<(), &'static str> {
+    if path.trim().is_empty() || path.len() > 512 {
+        return Err("path must be 1..512 bytes");
+    }
+    if path.starts_with('/')
+        || path.contains('\0')
+        || path.contains('\n')
+        || path.contains('\r')
+        || path.split('/').any(|segment| segment == "..")
+    {
+        return Err("path must be relative and must not contain '..' or control characters");
+    }
+    Ok(())
+}
+
+fn parse_soil_encoded_json(text: &str) -> Result<Value, String> {
+    let trimmed = text.trim();
+    let decoded = if trimmed.starts_with('"') {
+        serde_json::from_str::<String>(trimmed).map_err(|error| error.to_string())?
+    } else {
+        trimmed.to_string()
+    };
+    serde_json::from_str::<Value>(&decoded).map_err(|error| error.to_string())
+}
+
+fn eval_result_text(value: &Value) -> Option<&str> {
+    value.get("result").and_then(Value::as_str)
+}
+
 async fn native_loam(
     app: &Shared,
     headers: &HeaderMap,
@@ -1454,6 +1523,181 @@ async fn native_loam(
             }
             Err(error) => loam_error_response(request_id, name, error),
         },
+        "loam_image_attach" => {
+            let image = match loam_image_id(&args, app.loam.image()) {
+                Ok(image) => image,
+                Err(message) => return loam_invalid_params(request_id, name, message),
+            };
+            match app.loam.status_image(image).await {
+                Ok(data) => {
+                    let view = data.get("view").cloned().unwrap_or(Value::Null);
+                    let runtime = data.get("runtime").cloned().unwrap_or(Value::Null);
+                    let child_alive = runtime
+                        .get("result")
+                        .and_then(|result| result.get("child_alive"))
+                        .and_then(Value::as_bool);
+                    tool_value_response(
+                        request_id,
+                        json!({
+                            "provider": "loam",
+                            "origin": "agora-one",
+                            "image": image,
+                            "attached": true,
+                            "persistent": true,
+                            "child_alive": child_alive,
+                            "view": view,
+                            "runtime": runtime,
+                            "repl": {
+                                "eval_tool": "loam_image_eval",
+                                "read_tool": "loam_image_read",
+                                "edit_tool": "loam_image_edit",
+                                "codemode": [
+                                    "codemode/read-file",
+                                    "codemode/write-file",
+                                    "codemode/exec",
+                                    "codemode/reload",
+                                    "codemode/list-artifacts",
+                                    "codemode/done"
+                                ],
+                                "note": "Attachment is stateless because the image stays live in loamd. Use this image id with loam_image_eval, loam_image_read, or loam_image_edit."
+                            }
+                        }),
+                    )
+                }
+                Err(error) => loam_error_response(request_id, name, error),
+            }
+        }
+        "loam_image_read" => {
+            let image = match loam_image_id(&args, app.loam.image()) {
+                Ok(image) => image,
+                Err(message) => return loam_invalid_params(request_id, name, message),
+            };
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            if let Err(message) = validate_loam_image_path(path) {
+                return loam_invalid_params(request_id, name, message);
+            }
+            let source = format!("(json-encode (codemode/read-file {}))", soil_string(path));
+            match app
+                .loam
+                .eval_image(image, &source, Some(&auth.principal), None)
+                .await
+            {
+                Ok(result) => match eval_result_text(&result)
+                    .ok_or_else(|| "image eval returned no result text".to_string())
+                    .and_then(parse_soil_encoded_json)
+                {
+                    Ok(Value::String(content)) => tool_value_response(
+                        request_id,
+                        json!({
+                            "provider": "loam",
+                            "image": image,
+                            "path": path,
+                            "media_type": "text/plain",
+                            "content": content,
+                            "bytes": content.len(),
+                        }),
+                    ),
+                    Ok(other) => json_response(
+                        StatusCode::OK,
+                        rpc_error(
+                            request_id.clone(),
+                            -32004,
+                            "image read did not return text content",
+                            Some(
+                                json!({"tool": name, "image": image, "path": path, "value": other}),
+                            ),
+                            Some("unavailable"),
+                        ),
+                    ),
+                    Err(error) => json_response(
+                        StatusCode::OK,
+                        rpc_error(
+                            request_id.clone(),
+                            -32004,
+                            format!("image read result was not valid JSON: {error}"),
+                            Some(json!({"tool": name, "image": image, "path": path})),
+                            Some("unavailable"),
+                        ),
+                    ),
+                },
+                Err(error) => loam_error_response(request_id, name, error),
+            }
+        }
+        "loam_image_edit" => {
+            let image = match loam_image_id(&args, app.loam.image()) {
+                Ok(image) => image,
+                Err(message) => return loam_invalid_params(request_id, name, message),
+            };
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            if let Err(message) = validate_loam_image_path(path) {
+                return loam_invalid_params(request_id, name, message);
+            }
+            let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+            if content.len() > 32768 {
+                return loam_invalid_params(request_id, name, "content is bounded to 32768 bytes");
+            }
+            let source = format!(
+                "(let ((r (codemode/write-file {} {}))) (if (ok? r) (json-encode (list (list :ok #t) (list :path {}) (list :bytes {}))) (str \"Error: \" r)))",
+                soil_string(path),
+                soil_string(content),
+                soil_string(path),
+                content.len()
+            );
+            if source.len() > 32 * 1024 {
+                return loam_invalid_params(
+                    request_id,
+                    name,
+                    "encoded edit source is bounded to 32768 bytes; split the edit or use loam_image_eval",
+                );
+            }
+            let expected = args.get("expect_generation").and_then(Value::as_u64);
+            match app
+                .loam
+                .eval_image(image, &source, Some(&auth.principal), expected)
+                .await
+            {
+                Ok(result) => match eval_result_text(&result)
+                    .ok_or_else(|| "image eval returned no result text".to_string())
+                    .and_then(parse_soil_encoded_json)
+                {
+                    Ok(Value::Object(object)) => tool_value_response(
+                        request_id,
+                        json!({
+                            "provider": "loam",
+                            "image": image,
+                            "path": path,
+                            "bytes": content.len(),
+                            "written": true,
+                            "actor": auth.principal,
+                            "result": object,
+                        }),
+                    ),
+                    Ok(other) => json_response(
+                        StatusCode::OK,
+                        rpc_error(
+                            request_id.clone(),
+                            -32004,
+                            "image edit returned an unexpected result",
+                            Some(
+                                json!({"tool": name, "image": image, "path": path, "value": other}),
+                            ),
+                            Some("unavailable"),
+                        ),
+                    ),
+                    Err(error) => json_response(
+                        StatusCode::OK,
+                        rpc_error(
+                            request_id.clone(),
+                            -32004,
+                            format!("image edit result was not valid JSON: {error}"),
+                            Some(json!({"tool": name, "image": image, "path": path})),
+                            Some("unavailable"),
+                        ),
+                    ),
+                },
+                Err(error) => loam_error_response(request_id, name, error),
+            }
+        }
         "loam_image_eval" => {
             let source = args
                 .get("source")
@@ -1461,35 +1705,12 @@ async fn native_loam(
                 .unwrap_or("")
                 .trim();
             if source.is_empty() || source.len() > 32 * 1024 {
-                return json_response(
-                    StatusCode::OK,
-                    rpc_error(
-                        request_id.clone(),
-                        -32602,
-                        "source must be 1..32768 bytes",
-                        Some(json!({"tool": name})),
-                        Some("invalid"),
-                    ),
-                );
+                return loam_invalid_params(request_id, name, "source must be 1..32768 bytes");
             }
-            let image = args
-                .get("image")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| app.loam.image());
-            if image.len() > 80 {
-                return json_response(
-                    StatusCode::OK,
-                    rpc_error(
-                        request_id.clone(),
-                        -32602,
-                        "image id is bounded to 80 bytes",
-                        Some(json!({"tool": name})),
-                        Some("invalid"),
-                    ),
-                );
-            }
+            let image = match loam_image_id(&args, app.loam.image()) {
+                Ok(image) => image,
+                Err(message) => return loam_invalid_params(request_id, name, message),
+            };
             let expected = args.get("expect_generation").and_then(Value::as_u64);
             match app
                 .loam

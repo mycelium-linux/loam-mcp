@@ -293,7 +293,7 @@ interface loam {
   record loam-images-list-args {
     include-stopped: option<bool>,
   }
-  /// List every live Loam image hosted by this MCP origin, including its id, mode, generation, spore, roots and principal context. Use the returned image id with loam_image_eval.
+  /// List every live Loam/Soil image hosted by this MCP origin, including its id, mode, generation, spore, roots and principal context. Use the returned image id with loam_image_attach, loam_image_eval, loam_image_read, or loam_image_edit.
   /// @mcp.tool loam_images_list
   /// @mcp.family loam
   /// @mcp.interface loam
@@ -303,15 +303,67 @@ interface loam {
   /// @mcp.sensitive false
   /// @mcp.idempotent true
   /// @mcp.consent {"resource":"vfs","operation":"list","access":"read"}
-  /// @mcp.input {"type":"object","properties":{"include_stopped":{"type":"boolean","description":"Include images that are not currently live."}}}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"include_stopped":{"type":"boolean","description":"Include images that are not currently live."}}}
   images-list: func(args: loam-images-list-args) -> result<json-string, tool-error>;
+
+  record loam-image-attach-args {
+    image: option<string>,
+  }
+  /// Attach to a live Loam/Soil image and inspect its persistent REPL/codemode runtime. Attachment is stateless because the image stays live in loamd; the response returns the image view, runtime status, loaded sources and the REPL/codemode helpers. Use the image id with loam_image_eval, loam_image_read, or loam_image_edit. No dispatch or agent is needed.
+  /// @mcp.tool loam_image_attach
+  /// @mcp.family loam
+  /// @mcp.interface loam
+  /// @mcp.function image-attach
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"list","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"image":{"type":"string","minLength":1,"maxLength":80,"description":"Live image id; defaults to the gateway image."}}}
+  image-attach: func(args: loam-image-attach-args) -> result<json-string, tool-error>;
+
+  record loam-image-read-args {
+    image: option<string>,
+    path: string,
+  }
+  /// Read a text file from a live Loam/Soil image using the image's codemode/read-file helper. Paths are relative to the image workspace; parent traversal is refused. Read-only and does not need a dispatch.
+  /// @mcp.tool loam_image_read
+  /// @mcp.family loam
+  /// @mcp.interface loam
+  /// @mcp.function image-read
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"read","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"image":{"type":"string","minLength":1,"maxLength":80,"description":"Live image id; defaults to the gateway image."},"path":{"type":"string","minLength":1,"maxLength":512,"description":"Relative path inside the live image workspace."}},"required":["path"]}
+  image-read: func(args: loam-image-read-args) -> result<json-string, tool-error>;
+
+  record loam-image-edit-args {
+    image: option<string>,
+    path: string,
+    content: string,
+    expect-generation: option<s64>,
+  }
+  /// Edit a text file in a live Loam/Soil image using the image's codemode/write-file helper. Paths are relative to the image workspace; parent traversal is refused. The edit takes effect immediately in the persistent image and returns the image, path, byte count and actor; no dispatch or agent is needed. Optionally pass expect_generation for native images.
+  /// @mcp.tool loam_image_edit
+  /// @mcp.family loam
+  /// @mcp.interface loam
+  /// @mcp.function image-edit
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"vfs","operation":"write","access":"write"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"image":{"type":"string","minLength":1,"maxLength":80,"description":"Live image id; defaults to the gateway image."},"path":{"type":"string","minLength":1,"maxLength":512,"description":"Relative path inside the live image workspace."},"content":{"type":"string","maxLength":32768,"description":"Complete text content to write live through codemode/write-file."},"expect_generation":{"type":"integer","minimum":0,"description":"Optional optimistic generation check for native images."}},"required":["path","content"]}
+  image-edit: func(args: loam-image-edit-args) -> result<json-string, tool-error>;
 
   record loam-image-eval-args {
     image: option<string>,
     source: string,
     expect-generation: option<s64>,
   }
-  /// Evaluate one bounded Soil form in a live Loam image and return its result. This is a persistent REPL: the selected image keeps state across calls. The actor is the authenticated caller; expect_generation provides an optional optimistic concurrency check.
+  /// Evaluate one bounded Soil form in a live Loam/Soil image and return its result. This is a persistent REPL/codemode evaluator: the selected image keeps definitions and state across calls. The loaded harness includes codemode/read-file, codemode/write-file, codemode/exec, codemode/reload, codemode/list-artifacts and codemode/done. The actor is the authenticated caller; expect_generation provides an optional optimistic concurrency check. No dispatch or agent is needed.
   /// @mcp.tool loam_image_eval
   /// @mcp.family loam
   /// @mcp.interface loam
@@ -321,7 +373,7 @@ interface loam {
   /// @mcp.sensitive false
   /// @mcp.idempotent false
   /// @mcp.consent {"resource":"vfs","operation":"write","access":"write"}
-  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"image":{"type":"string","minLength":1,"maxLength":80,"description":"Live image id; defaults to the gateway image."},"source":{"type":"string","minLength":1,"maxLength":32768,"description":"One bounded Soil expression to evaluate in the persistent image."},"expect_generation":{"type":"integer","minimum":0,"description":"Optional optimistic generation check."}},"required":["source"]}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"image":{"type":"string","minLength":1,"maxLength":80,"description":"Live image id; defaults to the gateway image."},"source":{"type":"string","minLength":1,"maxLength":32768,"description":"One bounded Soil expression to evaluate in the persistent image, e.g. (codemode/read-file \"path\") or (codemode/write-file \"path\" \"text\")."},"expect_generation":{"type":"integer","minimum":0,"description":"Optional optimistic generation check."}},"required":["source"]}
   image-eval: func(args: loam-image-eval-args) -> result<json-string, tool-error>;
 }
 
