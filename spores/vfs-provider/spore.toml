@@ -21,3 +21,11 @@ surfaces = ["native"]
 [grants]
 "soil:vfs" = "read the granted VFS namespace"
 "soil:vfs-mut" = "write within the granted VFS namespace"
+
+[presentation]
+badge = "V"
+color = "#5fb3a1"
+
+[catalog]
+categories = ["system", "developer-tools"]
+keywords = ["vfs", "files", "workspace", "mcp", "wit"]

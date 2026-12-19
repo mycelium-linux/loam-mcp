@@ -23,3 +23,11 @@ surfaces = ["native"]
 
 [grants]
 "loam:plugin" = "0.1.0"
+
+[presentation]
+badge = "L"
+color = "#9b87f5"
+
+[catalog]
+categories = ["system", "developer-tools"]
+keywords = ["loam", "loamd", "images", "ipc", "mcp", "wit"]
