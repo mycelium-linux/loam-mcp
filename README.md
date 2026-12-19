@@ -73,6 +73,28 @@ use the full concurrency budget; data tools are bounded to `max - reserve`, so
 data work cannot starve the reserved control plane. Saturation returns a typed
 `429` busy error instead of queueing without bound.
 
+### Local key authentication
+
+For first-party clients on trusted Mycelium hosts (for example `mcp.myc` and
+pi on a workstation), the gateway accepts a static bearer key in addition to
+public OAuth. Configure these environment variables on the gateway:
+
+```text
+MYCELIUM_MCP_LOCAL_TOKEN=<random secret>
+MYCELIUM_MCP_LOCAL_PRINCIPAL=avery@fpl.dev
+# Optional; defaults are read from MYCELIUM_MCP_IDENTITIES for the principal.
+MYCELIUM_MCP_LOCAL_SUBJECT=<oidc subject>
+MYCELIUM_MCP_LOCAL_ISSUER=https://sso.fpl.dev
+MYCELIUM_MCP_LOCAL_TENANT=fpl
+MYCELIUM_MCP_LOCAL_SCOPES=mcp:read mcp:write mcp:desktop mcp:dispatch mcp:interrupt mcp:tasks:write mcp:tasks:sensitive
+MYCELIUM_MCP_LOCAL_CLIENT=local-key
+```
+
+A matching `Authorization: Bearer <key>` is mapped to the same internal
+identity headers produced by fpl-auth vouch; non-matching tokens still go
+through normal OAuth vouch. Keep the key out of config files checked into git
+and inject it from the service environment or a secret store.
+
 ## Performance note
 
 The Soil JSON decoder is slow per lane record (`dm/lane-list-result` ~2s).

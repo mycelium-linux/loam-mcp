@@ -132,6 +132,15 @@ async fn main() -> anyhow::Result<()> {
         wit_cache: Arc::new(Mutex::new(HashMap::new())),
     });
 
+    if std::env::var("MYCELIUM_MCP_LOCAL_TOKEN")
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+    {
+        info!(
+            principal = %std::env::var("MYCELIUM_MCP_LOCAL_PRINCIPAL").unwrap_or_default(),
+            "static local key authentication enabled"
+        );
+    }
     let listen = app.cfg.listen.clone();
     let router = Router::new()
         .route("/mcp", post(mcp))
@@ -781,6 +790,136 @@ fn synthetic_identity_headers(
     headers
 }
 
+fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
+    let provided = provided.as_bytes();
+    let expected = expected.as_bytes();
+    if provided.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in provided.iter().zip(expected.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+/// Static local/operator key authentication for trusted first-party clients
+/// such as pi on `mcp.myc`. OAuth remains the public path; a matching key is
+/// synthesized into the same internal identity headers fpl-auth vouch emits.
+fn local_key_auth(
+    token: &str,
+    request_id: &Value,
+    required_scope: &str,
+) -> Option<Result<HeaderMap, Response>> {
+    let expected = std::env::var("MYCELIUM_MCP_LOCAL_TOKEN").ok()?;
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return None;
+    }
+    if !constant_time_token_eq(token, expected) {
+        return None;
+    }
+    let principal = std::env::var("MYCELIUM_MCP_LOCAL_PRINCIPAL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())?;
+    let identities: Option<Value> = std::env::var("MYCELIUM_MCP_IDENTITIES")
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let identity = identities.as_ref().and_then(|value| value.get(&principal));
+    let issuer = std::env::var("MYCELIUM_MCP_LOCAL_ISSUER")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            identity
+                .and_then(|entry| entry.get("issuer"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "https://sso.fpl.dev".to_string());
+    let subject = std::env::var("MYCELIUM_MCP_LOCAL_SUBJECT")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            identity
+                .and_then(|entry| entry.get("subject"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let Some(subject) = subject else {
+        return Some(Err(auth_http_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            request_id.clone(),
+            -32002,
+            "local key authentication is not configured with a subject",
+            "dependency_unavailable",
+        )));
+    };
+    let tenant = std::env::var("MYCELIUM_MCP_LOCAL_TENANT")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            identity
+                .and_then(|entry| entry.get("tenant"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            std::env::var("MYCELIUM_MCP_DEFAULT_TENANT")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| "fpl".to_string());
+    let scopes = std::env::var("MYCELIUM_MCP_LOCAL_SCOPES")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            "mcp:read mcp:write mcp:desktop mcp:dispatch mcp:interrupt mcp:tasks:write mcp:tasks:sensitive"
+                .to_string()
+        });
+    if !scopes
+        .split_whitespace()
+        .any(|scope| scope_satisfies(scope, required_scope))
+    {
+        return Some(Err(auth_http_error(
+            StatusCode::FORBIDDEN,
+            request_id.clone(),
+            -32003,
+            "local key scope does not cover this operation",
+            "authorization",
+        )));
+    }
+    let client = std::env::var("MYCELIUM_MCP_LOCAL_CLIENT")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "local-key".to_string());
+    let mut headers = HeaderMap::new();
+    let values = [
+        ("x-mycelium-principal", principal),
+        ("x-mycelium-issuer", issuer),
+        ("x-mycelium-subject", subject),
+        ("x-mycelium-client", client),
+        ("x-mycelium-audience", audience_url()),
+        ("x-mycelium-tenant", tenant),
+        ("x-mycelium-scopes", scopes),
+    ];
+    for (name, value) in values {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+    Some(Ok(headers))
+}
+
 async fn authenticate_bearer(
     app: &Shared,
     incoming: &HeaderMap,
@@ -802,6 +941,9 @@ async fn authenticate_bearer(
             "unauthorized",
         ));
     };
+    if let Some(local) = local_key_auth(token, request_id, required_scope) {
+        return local;
+    }
     let effective_scopes;
     let client_id;
     match vouch_bearer(app, token, required_scope).await {
