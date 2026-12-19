@@ -1,0 +1,15 @@
+package vfs:vfs@0.1.0;
+
+interface vfs {
+  vfs-list: func(request: string) -> result<string, string>;
+  vfs-stat: func(request: string) -> result<string, string>;
+  vfs-read: func(request: string) -> result<string, string>;
+  vfs-write: func(request: string) -> result<string, string>;
+  vfs-mkdir: func(request: string) -> result<string, string>;
+}
+
+world provider {
+  import soil:vfs/vfs@1.0.0;
+  import soil:vfs-mut/vfs-mut@0.1.0;
+  export vfs;
+}

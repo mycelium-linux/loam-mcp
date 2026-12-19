@@ -1,0 +1,17 @@
+package loam:ipc@0.1.0;
+
+interface loam {
+  images-list: func(request: string) -> result<string, string>;
+  image-plan: func(request: string) -> result<string, string>;
+  image-start: func(request: string) -> result<string, string>;
+  image-stop: func(request: string) -> result<string, string>;
+  image-attach: func(request: string) -> result<string, string>;
+  image-read: func(request: string) -> result<string, string>;
+  image-edit: func(request: string) -> result<string, string>;
+  image-eval: func(request: string) -> result<string, string>;
+}
+
+world provider {
+  import loam:plugin/ipc@0.1.0;
+  export loam;
+}

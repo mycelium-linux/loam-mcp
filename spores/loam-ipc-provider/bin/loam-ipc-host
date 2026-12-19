@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Sidecar for the Loam IPC provider Spore.
+
+Forwards loam:plugin/ipc calls to the local loamd Unix socket. The gateway's
+authenticated MCP layer remains the authority; this is transport only.
+"""
+import json
+import os
+import socket
+import sys
+
+SOCKET = os.environ.get("LOAM_GATEWAY_SOCKET") or os.path.join(
+    os.path.expanduser("~"), ".local/share/loam/loamd.sock"
+)
+
+
+def rpc(request):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    s.connect(SOCKET)
+    s.sendall((json.dumps(request) + "\n").encode())
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    response = json.loads(data.decode())
+    if not response.get("ok"):
+        raise RuntimeError(response.get("error") or "loamd request failed")
+    return response.get("data")
+
+
+def soil_string(value):
+    return json.dumps(value)
+
+
+def handle(method, payload):
+    if method == "images-list":
+        data = rpc({"op": "image-list"})
+        return data if isinstance(data, dict) else {"images": data}
+    if method == "image-plan":
+        spore = payload.get("spore")
+        if not spore:
+            raise ValueError("spore is required")
+        return rpc({"op": "image-plan", "spore": spore})
+    if method == "image-start":
+        spore = payload.get("spore")
+        if not spore:
+            raise ValueError("spore is required")
+        image = payload.get("image") or os.path.basename(spore.rstrip("/")) or "image"
+        request = {"op": "image-start", "id": image, "spore": spore}
+        if payload.get("context"):
+            request["context"] = payload["context"]
+        return rpc(request)
+    if method == "image-stop":
+        image = payload.get("image") or payload.get("id") or "theseus"
+        return rpc({"op": "image-stop", "id": image})
+    if method == "image-attach":
+        image = payload.get("image") or "theseus"
+        return rpc({"op": "image-status", "id": image})
+    if method == "image-read":
+        image = payload.get("image") or "theseus"
+        path = payload.get("path")
+        if not path:
+            raise ValueError("path is required")
+        data = rpc({
+            "op": "image-eval",
+            "id": image,
+            "source": "(codemode/read-file " + soil_string(path) + ")",
+        })
+        return {"image": image, "path": path, "result": data}
+    if method == "image-edit":
+        image = payload.get("image") or "theseus"
+        path = payload.get("path")
+        content = payload.get("content")
+        if not path or content is None:
+            raise ValueError("path and content are required")
+        data = rpc({
+            "op": "image-eval",
+            "id": image,
+            "source": "(codemode/write-file " + soil_string(path) + " " + soil_string(content) + ")",
+        })
+        return {"image": image, "path": path, "bytes": len(content.encode()), "result": data}
+    if method == "image-eval":
+        image = payload.get("image") or "theseus"
+        source = payload.get("source")
+        if not source:
+            raise ValueError("source is required")
+        return rpc({"op": "image-eval", "id": image, "source": source})
+    raise ValueError("unknown loam ipc method: " + method)
+
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            request = json.loads(line)
+            method = request.get("method")
+            payload = request.get("payload") or request.get("params") or {}
+            result = handle(method, payload)
+            out = {"ok": True, "payload": result}
+        except Exception as error:  # noqa: BLE001 - sidecar protocol error
+            out = {"ok": False, "error": str(error)}
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

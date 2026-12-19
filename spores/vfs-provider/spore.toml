@@ -1,0 +1,23 @@
+schema = 1
+
+[spore]
+id = "dev.fungos.vfs-provider"
+name = "vfs-provider"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+summary = "VFS WIT provider exporting vfs_list/vfs_stat/vfs_read/vfs_write/vfs_mkdir"
+
+[engine]
+soil = ">=0.1"
+target = "wasm32-wasip2"
+
+[module]
+path = "module.wasm"
+
+[launch]
+default = "native"
+surfaces = ["native"]
+
+[grants]
+"soil:vfs" = "read the granted VFS namespace"
+"soil:vfs-mut" = "write within the granted VFS namespace"

@@ -290,13 +290,7 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
                 native_loam(&app, &headers, &request, &request_id, name).await
             }
             Some(name) if wit_native_enabled(&app, name) => {
-                if let Some(response) =
-                    dynamic_tool_call(&app, &headers, &request, &request_id, name).await
-                {
-                    response
-                } else {
-                    native_wit(&app, &headers, &request, &request_id, name).await
-                }
+                native_wit(&app, &headers, &request, &request_id, name).await
             }
             Some(name) => {
                 if let Some(response) =

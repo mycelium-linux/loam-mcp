@@ -1,0 +1,6 @@
+spore-lock 1
+spore dev.fungos.vfs-provider
+version 0.1.0
+file 88a7bac7f8863229126196bf2da50ffeba2e131be1df98335708c2c3b0644515 193190 module.wasm
+file f9378a1bb5475c2e27fe69e52edebc08bb367c1fe1ffd3eacb1816780a5b66b0 453 spore.toml
+digest 8c4db66a5b80fb1e1699ec5d476bc2967ac174787e3d428ba938979a3ae4b52c
