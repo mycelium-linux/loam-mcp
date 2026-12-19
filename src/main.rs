@@ -1745,7 +1745,6 @@ async fn native_loam(
         Ok(auth) => auth,
         Err(response) => return response,
     };
-    let _image = app.image_lock.lock().await;
     match name {
         "loam_images_list" => match app.loam.list_images().await {
             Ok(data) => {
@@ -1838,6 +1837,7 @@ async fn native_loam(
             if let Err(message) = validate_loam_image_path(path) {
                 return loam_invalid_params(request_id, name, message);
             }
+            let _image = app.image_lock.lock().await;
             let source = format!("(json-encode (codemode/read-file {}))", soil_string(path));
             match app
                 .loam
@@ -1898,6 +1898,7 @@ async fn native_loam(
             if content.len() > 32768 {
                 return loam_invalid_params(request_id, name, "content is bounded to 32768 bytes");
             }
+            let _image = app.image_lock.lock().await;
             let source = format!(
                 "(let ((r (codemode/write-file {} {}))) (if (ok? r) (json-encode (list (list :ok #t) (list :path {}) (list :bytes {}))) (str \"Error: \" r)))",
                 soil_string(path),
@@ -1973,6 +1974,7 @@ async fn native_loam(
                 Ok(image) => image,
                 Err(message) => return loam_invalid_params(request_id, name, message),
             };
+            let _image = app.image_lock.lock().await;
             let expected = args.get("expect_generation").and_then(Value::as_u64);
             match app
                 .loam
