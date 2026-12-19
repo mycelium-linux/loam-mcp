@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, OriginalUri, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -151,6 +151,10 @@ async fn main() -> anyhow::Result<()> {
             "/.well-known/oauth-authorization-server",
             get(oauth_authorization_server),
         )
+        .route("/authorize", get(compat_authorize))
+        .route("/token", post(compat_token))
+        .route("/register", post(compat_register))
+        .route("/revoke", post(compat_revoke))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(&listen).await?;
@@ -501,6 +505,82 @@ async fn oauth_protected_resource() -> Response {
     )
 }
 
+fn fpl_auth_internal_url() -> String {
+    std::env::var("MYCELIUM_FPL_AUTH_INTERNAL_URL")
+        .unwrap_or_else(|_| "http://100.70.187.127:4000".to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+async fn compat_authorize(OriginalUri(uri): OriginalUri) -> Response {
+    let query = uri
+        .query()
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("?{value}"))
+        .unwrap_or_default();
+    let location = format!("https://sso.fpl.dev/authorize{query}");
+    let mut response = Response::new(axum::body::Body::empty());
+    *response.status_mut() = StatusCode::FOUND;
+    if let Ok(value) = HeaderValue::from_str(&location) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("location"), value);
+    }
+    response
+}
+
+async fn proxy_oauth_endpoint(
+    app: Shared,
+    headers: HeaderMap,
+    body: Bytes,
+    path: &str,
+) -> Response {
+    let url = format!("{}{}", fpl_auth_internal_url(), path);
+    let mut request = app.http.post(&url).body(body);
+    for name in ["content-type", "authorization"] {
+        if let Some(value) = headers.get(name) {
+            request = request.header(name, value);
+        }
+    }
+    match request.timeout(Duration::from_secs(15)).send().await {
+        Ok(response) => {
+            let status = StatusCode::from_u16(response.status().as_u16())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let content_type = response.headers().get("content-type").cloned();
+            let bytes = response.bytes().await.unwrap_or_default();
+            let mut out = Response::new(axum::body::Body::from(bytes));
+            *out.status_mut() = status;
+            if let Some(value) = content_type {
+                out.headers_mut().insert("content-type", value);
+            }
+            out.headers_mut().insert(
+                HeaderName::from_static("access-control-allow-origin"),
+                HeaderValue::from_static("*"),
+            );
+            out
+        }
+        Err(error) => {
+            warn!(%error, path, "fpl-auth compatibility proxy failed");
+            json_response(
+                StatusCode::BAD_GATEWAY,
+                json!({"error": "temporary_unavailable"}),
+            )
+        }
+    }
+}
+
+async fn compat_token(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    proxy_oauth_endpoint(app, headers, body, "/token").await
+}
+
+async fn compat_register(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    proxy_oauth_endpoint(app, headers, body, "/register").await
+}
+
+async fn compat_revoke(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    proxy_oauth_endpoint(app, headers, body, "/revoke").await
+}
+
 async fn oauth_authorization_server() -> Response {
     json_response(
         StatusCode::OK,
@@ -665,7 +745,7 @@ async fn authenticate_bearer(
         ));
     };
     let mut effective_scopes;
-    let mut client_id;
+    let client_id;
     match vouch_bearer(app, token, required_scope).await {
         Ok(vouch) => {
             client_id = vouch

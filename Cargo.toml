@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
 description = "Rust/tokio MCP gateway with Loam IPC and load-aware routing"
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "original-uri"] }
 anyhow = "1"
 bytes = "1"
 http = "1"
