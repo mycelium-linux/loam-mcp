@@ -90,6 +90,13 @@
                 #t
                 (w/has-key? (rest obj) key))))))
 
+(defun w/jassoc (key value obj)
+  (if (nil? obj)
+      (list (list key value))
+      (if (= (w/key-string (first (first obj))) (w/key-string key))
+          (cons (list key value) (rest obj))
+          (cons (first obj) (w/jassoc key value (rest obj))))))
+
 (defun w/err (code message data kind retryable)
   (list
     (list :__mcp_error
@@ -117,8 +124,8 @@
     (if (nil? value) default value)))
 
 (defun w/header (ctx key)
-  (let ((value (field (field ctx :headers) key)))
-    (if (nil? value) "" (str value))))
+  (let ((value (w/lookup (field ctx :headers) key)))
+    (if (or (nil? value) (= value #f)) "" (str value))))
 
 (defun w/principal (ctx)
   (str (field ctx :principal)))
@@ -152,7 +159,7 @@
           ((= line "") (w/toml-parse-into (rest lines) state section))
           ((= line "[[project]]")
            (w/toml-parse-into (rest lines)
-             (assoc :projects (append (field state :projects) (list "")) state)
+             (w/jassoc :projects (append (field state :projects) (list "")) state)
              :project))
           ((w/prefix? line "[")
            (w/toml-parse-into (rest lines) state :other))
@@ -165,16 +172,16 @@
                       (let ((vals (field state :projects))
                             (count (length vals)))
                         (w/toml-parse-into (rest lines)
-                          (assoc :projects
+                          (w/jassoc :projects
                             (append (take (- count 1) vals)
                                     (list (w/unquote raw))) state)
                           section))
                       (w/toml-parse-into (rest lines) state section)))
-                 ((= key "id") (w/toml-parse-into (rest lines) (assoc :id (w/unquote raw) state) section))
-                 ((= key "name") (w/toml-parse-into (rest lines) (assoc :name (w/unquote raw) state) section))
-                 ((= key "root") (w/toml-parse-into (rest lines) (assoc :root (w/unquote raw) state) section))
-                 ((= key "mount") (w/toml-parse-into (rest lines) (assoc :mount (w/unquote raw) state) section))
-                 ((= key "marbles_book") (w/toml-parse-into (rest lines) (assoc :book (w/unquote raw) state) section))
+                 ((= key "id") (w/toml-parse-into (rest lines) (w/jassoc :id (w/unquote raw) state) section))
+                 ((= key "name") (w/toml-parse-into (rest lines) (w/jassoc :name (w/unquote raw) state) section))
+                 ((= key "root") (w/toml-parse-into (rest lines) (w/jassoc :root (w/unquote raw) state) section))
+                 ((= key "mount") (w/toml-parse-into (rest lines) (w/jassoc :mount (w/unquote raw) state) section))
+                 ((= key "marbles_book") (w/toml-parse-into (rest lines) (w/jassoc :book (w/unquote raw) state) section))
                  (else (w/toml-parse-into (rest lines) state section))))))))))
 
 (defun w/toml-parse (text)
@@ -206,6 +213,12 @@
 
 (defun w/count (xs)
   (if (nil? xs) 0 (length xs)))
+
+(defun w/take-safe (n xs)
+  (if (or (nil? xs) (<= (w/count xs) 0)) (list) (take n xs)))
+
+(defun w/drop-safe (n xs)
+  (if (or (nil? xs) (<= (w/count xs) 0) (>= n (w/count xs))) (list) (drop n xs)))
 
 (defun w/desktops-dir (env)
   (let ((value (field env :desktops_dir)))
@@ -441,7 +454,7 @@
         (let ((root (w/vfs-root desktop)))
           (if (w/vfs-error? root)
               root
-              (let ((desktop (assoc :root root desktop)))
+              (let ((desktop (w/jassoc :root root desktop)))
                 (let ((prefix (if (or (nil? (field args :prefix)) (= (field args :prefix) ""))
                                   ""
                                   (w/safe-path (field args :prefix)))))
@@ -449,32 +462,36 @@
                       prefix
                       (let ((limit (w/max 1 (w/min (w/to-number (field args :limit) 100) 500)))
                             (offset (w/max 0 (w/to-number (field args :cursor) 0))))
-                        (let ((r (w/vfs-run ctx desktop
-                                    (str "ls " (w/sh-quote prefix) " --json"))))
+                        (let ((program "(if $prefix == \"\" then . else [.[] | select((.path == $prefix) or (.path | startswith($prefix + \"/\")))] end) as $f | {total: ($f | length), entries: $f[$offset:($offset + $limit)]}")
+                              (r (w/vfs-run ctx desktop
+                                    (str "ls " (w/sh-quote prefix) " --json | jq -c --arg prefix "
+                                         (w/sh-quote prefix)
+                                         " --argjson offset " (str offset)
+                                         " --argjson limit " (str limit)
+                                         " " (w/sh-quote program)))))
                           (if (not (field r :ok))
                               (w/unavailable "VFS list failed"
                                 (list (list :desktop (field desktop :id))
-                                      (list :detail (w/tail (field r :stderr) 500))))
-                              (let ((all (w/seq (w/json-or-nil (field r :stdout)))))
-                                (let ((filtered
-                                        (if (= prefix "")
-                                            all
-                                            (filter-with 'w/entry-under-prefix prefix all))))
-                                  (let ((total (w/count filtered)))
-                                    (let ((page (w/vfs-ref-entries
-                                                  (w/seq (take limit (drop offset filtered)))
-                                                  desktop)))
-                                      (list
-                                        (list :provider "vfs")
-                                        (list :desktop (field desktop :id))
-                                        (list :prefix prefix)
-                                        (list :entries (w/vec page))
-                                        (list :total total)
-                                        (list :cursor (list (list :offset offset) (list :limit limit)))
-                                        (list :next_cursor
-                                          (if (> total (+ offset limit))
-                                              (str (+ offset limit)) nil))
-                                        (list :truncated (> total (+ offset limit)))))))))))))))))))
+                                      (list :detail (w/tail (str (field r :stderr) (field r :stdout)) 500))))
+                              (let ((result (w/json-or-nil (field r :stdout))))
+                                (if (nil? result)
+                                    (w/unavailable "VFS list returned invalid JSON"
+                                      (list (list :desktop (field desktop :id))))
+                                    (let ((total (w/to-number (field result :total) 0)))
+                                      (let ((page (w/vfs-ref-entries
+                                                    (w/seq (field result :entries))
+                                                    desktop)))
+                                        (list
+                                          (list :provider "vfs")
+                                          (list :desktop (field desktop :id))
+                                          (list :prefix prefix)
+                                          (list :entries (w/vec page))
+                                          (list :total total)
+                                          (list :cursor (list (list :offset offset) (list :limit limit)))
+                                          (list :next_cursor
+                                            (if (> total (+ offset limit))
+                                                (str (+ offset limit)) nil))
+                                          (list :truncated (> total (+ offset limit)))))))))))))))))))
 
 (defun w/entry-under-prefix (entry prefix)
   (let ((p (str (field entry :path))))
@@ -510,7 +527,7 @@
         (let ((root (w/vfs-root desktop)))
           (if (w/vfs-error? root)
               root
-              (let ((desktop (assoc :root root desktop)))
+              (let ((desktop (w/jassoc :root root desktop)))
                 (let ((path (w/safe-path (field args :path))))
                   (if (w/vfs-error? path)
                       path
@@ -561,23 +578,33 @@
   (= (str (field entry :content_id)) cid))
 
 (defun w/resolve-cid-path (ctx desktop cid)
-  (let ((r (w/vfs-run ctx desktop (str "ls '' --json"))))
-    (if (not (field r :ok))
-        (w/unavailable "VFS listing failed"
-          (list (list :desktop (field desktop :id))
-                (list :detail (w/tail (str (field r :stderr) (field r :stdout)) 400))))
-        (let ((entries (w/seq (w/json-or-nil (field r :stdout)))))
-          (let ((match (first (filter-with 'w/entry-cid? cid entries))))
-            (if (nil? match)
-                (w/not-found "no authorized path in this Desktop references that content id"
-                  (list (list :desktop (field desktop :id)) (list :cid cid)))
-                match))))))
+  ;; Use the VFS index resolver directly. Scanning `ls ''` produced multi-MB
+  ;; JSON (thousands of entries) that the Soil decoder could not finish in the
+  ;; image eval budget, blocking both vfs_read-by-cid and later WIT calls.
+  (let ((r (w/vfs-run ctx desktop (str "resolve " (w/sh-quote cid) " --json"))))
+    (if (field r :ok)
+        (let ((entry (w/json-or-nil (field r :stdout))))
+          (if (nil? entry)
+              (w/unavailable "VFS resolve returned invalid JSON"
+                (list (list :desktop (field desktop :id)) (list :cid cid)))
+              entry))
+        (let ((text (str (field r :stderr) (field r :stdout))))
+          (if (or (string-contains? text "not found")
+                  (string-contains? text "no such")
+                  (string-contains? text "missing")
+                  (string-contains? text "invalid content id"))
+              (w/not-found "no authorized path in this Desktop references that content id"
+                (list (list :desktop (field desktop :id)) (list :cid cid)))
+              (w/unavailable "VFS resolve failed"
+                (list (list :desktop (field desktop :id))
+                      (list :cid cid)
+                      (list :detail (w/tail text 500)))))))))
 
 (defun w/vfs-read-slice (ctx desktop path offset count)
   (let ((bin (w/env ctx :vfs_bin "fungos-vfs"))
         (root (field desktop :root)))
     (w/exec
-      (str "tmp=$(mktemp) && trap 'rm -f \"$tmp\"' EXIT; "
+      (str "mkdir -p \"$HOME/.cache/mcp-tmp\"; tmp=$(mktemp \"$HOME/.cache/mcp-tmp/vfs.XXXXXX\") && trap 'rm -f \"$tmp\"' EXIT; "
            (w/sh-quote bin) " --root " (w/sh-quote root)
            " get " (w/sh-quote path) " --output \"$tmp\" >/dev/null 2>&1 || exit 44; "
            "dd if=\"$tmp\" bs=1 skip=" (str offset) " count=" (str count)
@@ -587,7 +614,7 @@
   (let ((bin (w/env ctx :vfs_bin "fungos-vfs"))
         (root (field desktop :root)))
     (w/exec
-      (str "tmp=$(mktemp) && trap 'rm -f \"$tmp\"' EXIT; "
+      (str "mkdir -p \"$HOME/.cache/mcp-tmp\"; tmp=$(mktemp \"$HOME/.cache/mcp-tmp/vfs.XXXXXX\") && trap 'rm -f \"$tmp\"' EXIT; "
            (w/sh-quote bin) " --root " (w/sh-quote root)
            " get " (w/sh-quote path) " --output \"$tmp\" >/dev/null 2>&1 || exit 44; "
            "base64 -w0 \"$tmp\"; printf '\n'; sha256sum \"$tmp\" | cut -d' ' -f1"))))
@@ -621,7 +648,7 @@
         (let ((root (w/vfs-root desktop)))
           (if (w/vfs-error? root)
               root
-              (let ((desktop (assoc :root root desktop)))
+              (let ((desktop (w/jassoc :root root desktop)))
                 (let ((path0
                         (if (or (nil? (field args :path)) (= (field args :path) ""))
                             (if (not (nil? (field args :cid)))
@@ -795,7 +822,7 @@
     (let ((url (str origin path))
           (hdr (str "x-fungos-desktop: " desktop)))
       (let ((r (w/exec
-                  (str "tmp=$(mktemp); tmp2=$(mktemp); trap 'rm -f \"$tmp\" \"$tmp2\"' EXIT; "
+                  (str "mkdir -p \"$HOME/.cache/mcp-tmp\"; tmp=$(mktemp \"$HOME/.cache/mcp-tmp/r.XXXXXX\"); tmp2=$(mktemp \"$HOME/.cache/mcp-tmp/r.XXXXXX\"); trap 'rm -f \"$tmp\" \"$tmp2\"' EXIT; "
                        "code=$(curl -sS --max-time 15 -o \"$tmp\" -w '%{http_code}' "
                        "-H 'content-type: application/json' "
                        "-H " (w/sh-quote hdr) " -H 'accept: application/json' "
@@ -1485,13 +1512,2189 @@
                                                                                                                         (list :request_id (field args :request_id))
                                                                                                                         (list :idempotency_key (field args :idempotency_key)))))
                                                                                                        (if dry-run
-                                                                                                           (assoc :task_id id (assoc :dry_run #t (assoc :audit audit outcome)))
+                                                                                                           (w/jassoc :task_id id (w/jassoc :dry_run #t (w/jassoc :audit audit outcome)))
                                                                                                            (let ((after-r (w/mb-run ctx desktop (str "show " (w/sh-quote id) " --json"))))
                                                                                                              (let ((task-after (if (field after-r :ok)
                                                                                                                                    (let ((arows (w/json-or-nil (w/trim (field after-r :stdout)))))
                                                                                                                                      (if (and (not (nil? arows)) (not (nil? (first arows)))) (first arows) arows))
                                                                                                                                    nil)))
-                                                                                                               (assoc :task_id id (assoc :dry_run #f (assoc :task task-after (assoc :revision rev-j (assoc :audit audit outcome))))))))))))))))))))))))))))))))))))))))))))))))
+                                                                                                               (w/jassoc :task_id id (w/jassoc :dry_run #f (w/jassoc :task task-after (w/jassoc :revision rev-j (w/jassoc :audit audit outcome))))))))))))))))))))))))))))))))))))))))))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Generic helpers for write/HTTP/provider/agent projections
+
+(defun w/err? (value)
+  (and (not (nil? value)) (not (nil? (field value :__mcp_error)))))
+
+(defun w/arg-string (args key default)
+  (let ((v (field args key)))
+    (if (or (nil? v) (= v #f)) default (str v))))
+
+(defun w/arg-trim (args key)
+  (let ((v (field args key)))
+    (if (nil? v) "" (w/trim (str v)))))
+
+(defun w/arg-bool (args key)
+  (let ((v (field args key)))
+    (and (not (nil? v)) (= v #t))))
+
+(defun w/arg-number (args key default)
+  (let ((v (field args key)))
+    (if (nil? v) default (w/to-number v default))))
+
+(defun w/opt-str (args key)
+  (let ((v (field args key)))
+    (if (or (nil? v) (= v #f) (= (w/trim (str v)) "")) nil (w/trim (str v)))))
+
+(defun w/sha256-hex (text)
+  (let ((r (w/exec (str "printf '%s' " (w/sh-quote (str text)) " | sha256sum | cut -d' ' -f1"))))
+    (if (field r :ok) (w/trim (field r :stdout)) "")))
+
+(defun w/now-iso ()
+  (let ((r (w/exec "date -u +%Y-%m-%dT%H:%M:%SZ")))
+    (if (field r :ok) (w/trim (field r :stdout)) "")))
+
+(defun w/now-ms ()
+  (let ((r (w/exec "date +%s%3N")))
+    (if (field r :ok) (w/to-number (w/trim (field r :stdout)) 0) 0)))
+
+(defun w/labels-csv (value)
+  (if (nil? value) ""
+      (let ((encoded (json-encode value)))
+        (if (w/prefix? encoded "[")
+            (w/join "," (map 'w/trim-str value))
+            (str value)))))
+
+(defun w/url-encode (text)
+  (let ((r (w/exec (str "jq -rn --arg v " (w/sh-quote (str text)) " '$v|@uri'"))))
+    (if (field r :ok) (w/trim (field r :stdout)) "")))
+
+;;; ---------------------------------------------------------------------------
+;;; desktops select
+
+(defun w/desktops-select (ctx args)
+  (let ((id (w/trim (if (nil? (field args :desktop)) "" (str (field args :desktop))))))
+    (if (= id "")
+        (w/invalid "desktop is required" nil)
+        (if (not (w/desktop-allowed? ctx id))
+            (w/denied "Desktop is outside the authorized scope"
+              (list (list :desktop id)
+                    (list :principal (w/principal ctx))
+                    (list :allowed_desktops (w/desktop-ids ctx))))
+            (let ((configs (w/desktop-configs (field ctx :env))))
+              (let ((desktop (w/find-desktop configs id)))
+                (if (nil? desktop)
+                    (w/invalid "unknown Desktop"
+                      (list (list :desktop id)
+                            (list :known (w/vec (map 'w/desktop-id configs)))))
+                    (let ((state-path (str (w/state-dir (field ctx :env)) "/state.json")))
+                      (let ((r (w/exec (str "mkdir -p " (w/sh-quote (w/state-dir (field ctx :env)))
+                                             " && mkdir -p \"$HOME/.cache/mcp-tmp\"; tmp=$(mktemp \"$HOME/.cache/mcp-tmp/vfs.XXXXXX\") && trap 'rm -f \"$tmp\"' EXIT; "
+                                             "if [ -f " (w/sh-quote state-path) " ]; then "
+                                             "jq --arg p " (w/sh-quote (w/principal ctx))
+                                             " --arg d " (w/sh-quote id)
+                                             " '.desktopDefaults = ((.desktopDefaults // {}) + {($p): $d})' "
+                                             (w/sh-quote state-path) " > \"$tmp\" || exit 9; "
+                                             "else printf '{\"desktopDefaults\":{%s:%s}}\\n' "
+                                             "$(jq -Rn --arg x " (w/sh-quote (w/principal ctx)) " '$x|@json') "
+                                             "$(jq -Rn --arg x " (w/sh-quote id) " '$x|@json') > \"$tmp\"; fi; "
+                                             "mv \"$tmp\" " (w/sh-quote state-path)))))
+                        (if (not (field r :ok))
+                            (w/unavailable "Desktop selection could not be persisted"
+                              (list (list :detail (w/tail (str (field r :stderr) (field r :stdout)) 500))))
+                            (list
+                              (list :provider "desktops")
+                              (list :selected (w/desktop-view desktop ctx))
+                              (list :default_desktop id)))))))))))) 
+
+;;; ---------------------------------------------------------------------------
+;;; task write helpers and grooming tools
+
+(defun w/write-projects (ctx)
+  (let ((entry (w/policy-entry ctx)))
+    (cond
+      ((not (nil? entry))
+       (let ((w (field entry :write)))
+         (if (nil? w) (list) w)))
+      ((or (= (w/principal ctx) "local")
+           (= (w/principal ctx) (w/env ctx :default_principal "local")))
+       (let ((raw (w/env ctx :write_task_projects "")))
+         (if (= raw "") (list)
+             (if (= raw "*") "*"
+                 (filter 'w/non-empty (map 'w/trim-str (string-split raw ",")))))))
+      (else (list)))))
+
+(defun w/write-project-allowed? (ctx project)
+  (let ((allowed (w/write-projects ctx)))
+    (cond
+      ((= allowed "*") #t)
+      ((nil? allowed) #f)
+      ((> (w/count (filter-with 'w/item-eq-id "*" allowed)) 0) #t)
+      ((> (w/count (filter-with 'w/item-eq-id (str project) allowed)) 0) #t)
+      (else #f))))
+
+(defun w/task-write-gate (ctx project sensitive)
+  (cond
+    ((not (= (w/env ctx :allow_write "1") "1"))
+     (w/unavailable "write operations are disabled for this connector" nil))
+    ((not (= (w/tasks-lineage-kind ctx) "records"))
+     (w/unavailable "task writes are records-lineage only"
+       (list (list :lineage (w/tasks-lineage-kind ctx)))))
+    ((not (w/task-project-allowed? ctx project))
+     (w/denied "task project is outside the authorized scope"
+       (list (list :project project)
+             (list :principal (w/principal ctx))
+             (list :allowed_task_projects (w/task-projects ctx)))))
+    ((not (w/write-project-allowed? ctx project))
+     (w/denied "task project is outside the write scope"
+       (list (list :principal (w/principal ctx))
+             (list :project project)
+             (list :allowed_write_projects (w/write-projects ctx)))))
+    ((and sensitive (not (= (w/env ctx :allow_sensitive "0") "1")))
+     (w/unavailable "sensitive operations are disabled for this connector" nil))
+    ((and sensitive
+          (let ((entry (w/policy-entry ctx)))
+            (and (not (nil? entry)) (not (= (field entry :sensitive) #t)))))
+     (w/denied "principal has no sensitive grant" (list (list :principal (w/principal ctx)))))
+    (else nil)))
+
+(defun w/task-write-allowed? (ctx project sensitive)
+  (nil? (w/task-write-gate ctx project sensitive)))
+
+(defun w/mb-write-run (ctx desktop command)
+  (let ((actor (str "mcp:" (w/principal ctx))))
+    (w/mb-run ctx desktop (str "--actor " (w/sh-quote actor) " " command))))
+
+(defun w/task-fetch (ctx desktop id)
+  (let ((r (w/mb-run ctx desktop (str "show " (w/sh-quote id) " --json"))))
+    (if (not (field r :ok))
+        (list (list :ok #f))
+        (let ((rows (w/json-or-nil (w/trim (field r :stdout)))))
+          (let ((task (if (and (not (nil? rows)) (not (nil? (first rows)))) (first rows) rows)))
+            (if (nil? task)
+                (list (list :ok #f))
+                (let ((rev-r (w/mb-run ctx desktop (str "revision " (w/sh-quote id)))))
+                  (list
+                    (list :ok #t)
+                    (list :task task)
+                    (list :revision (if (field rev-r :ok)
+                                        (w/json-or-nil (w/trim (field rev-r :stdout)))
+                                        nil))))))))))
+
+(defun w/task-revision-number (fetched)
+  (if (nil? fetched) nil
+      (w/to-number (field (field fetched :revision) :revision) nil)))
+
+(defun w/valid-task-status? (s)
+  (or (= s "open") (= s "in_progress") (= s "review") (= s "blocked")
+      (= s "deferred") (= s "closed")))
+
+(defun w/valid-priority? (n)
+  (and (not (nil? n)) (>= n 0) (<= n 4)))
+
+(defun w/audit (ctx args)
+  (list
+    (list :actor (str "mcp:" (w/principal ctx)))
+    (list :principal (w/principal ctx))
+    (list :request_id (field args :request_id))
+    (list :idempotency_key (field args :idempotency_key))))
+
+(defun w/tasks-create (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (if (nil? (field desktop :book))
+            (w/unavailable "Desktop has no Marbles book yet" (list (list :desktop (field desktop :id))))
+            (let ((project (w/arg-trim args :project))
+                  (title (w/arg-trim args :title)))
+              (cond
+                ((= project "") (w/invalid "project is required for create" nil))
+                ((= title "") (w/invalid "title is required for create" nil))
+                (else
+                 (let ((gate (w/task-write-gate ctx project #f)))
+                   (if (not (nil? gate))
+                       gate
+                       (let ((priority (w/to-number (field args :priority) 2)))
+                         (if (not (w/valid-priority? priority))
+                             (w/invalid "priority must be an integer from 0 to 4" nil)
+                             (let ((raw-id (w/opt-str args :task_id))
+                                   (ikey (w/opt-str args :idempotency_key))
+                                   (labels (w/labels-csv (field args :labels))))
+                               (let ((id (if (not (nil? raw-id)) raw-id
+                                             (if (not (nil? ikey))
+                                                 (str "mcp-" (w/head (w/sha256-hex (str "create" ikey project title)) 16))
+                                                 nil))))
+                                 (let ((issue-type (w/arg-string args :issue_type
+                                                   (w/arg-string args :type "task")))
+                                       (description (w/arg-string args :description ""))
+                                       (parent (w/opt-str args :parent))
+                                       (external (let ((x (w/opt-str args :external_ref))) (if (not (nil? x)) x (if (not (nil? ikey)) (str "mcp:" (w/principal ctx) ":" ikey) nil)))))
+                                   (if (w/arg-bool args :dry_run)
+                                       (list
+                                         (list :status "proposed")
+                                         (list :dry_run #t)
+                                         (list :operation "create")
+                                         (list :after (list
+                                                        (list :id id)
+                                                        (list :title title)
+                                                        (list :description description)
+                                                        (list :project project)
+                                                        (list :issue_type issue-type)
+                                                        (list :priority priority)
+                                                        (list :labels (w/vec (if (= labels "") (list) (string-split labels ","))))
+                                                        (list :parent parent)
+                                                        (list :external_ref external)
+                                                        (list :status "open")))
+                                         (list :audit (w/audit ctx args)))
+                                       (if (nil? id)
+                                           (w/invalid "create needs task_id or idempotency_key so a retry cannot duplicate work" nil)
+                                           (let ((existing (w/task-fetch ctx desktop id)))
+                                             (if (field existing :ok)
+                                                 (if (not (= (str (field (field existing :task) :title)) title))
+                                                     (w/err -32009 "task id already exists with a different title"
+                                                       (list (list :task_id id)
+                                                             (list :existing_title (field (field existing :task) :title)))
+                                                       "conflict" #f)
+                                                     (list
+                                                       (list :status "replayed")
+                                                       (list :idempotent_replay #t)
+                                                       (list :task (field existing :task))
+                                                       (list :revision (field existing :revision))
+                                                       (list :audit (w/audit ctx args))))
+                                                 (let ((cmd (str "--project " (w/sh-quote project)
+                                                                 " create " (w/sh-quote title)
+                                                                 " --priority " (str priority)
+                                                                 (if (nil? id) "" (str " --id " (w/sh-quote id)))
+                                                                 (if (= description "") "" (str " --description " (w/sh-quote description)))
+                                                                 (if (= issue-type "") "" (str " --type " (w/sh-quote issue-type)))
+                                                                 (if (= labels "") "" (str " --labels " (w/sh-quote labels)))
+                                                                 (if (nil? parent) "" (str " --parent " (w/sh-quote parent)))
+                                                                 (if (nil? external) "" (str " --external-ref " (w/sh-quote external)))
+                                                                 (if (nil? (field args :available_at)) "" (str " --available-at " (str (field args :available_at))))
+                                                                 (if (nil? (field args :metadata)) "" (str " --metadata " (w/sh-quote (json-encode (field args :metadata))))))))
+                                                   (let ((wr (w/mb-write-run ctx desktop cmd)))
+                                                     (if (not (field wr :ok))
+                                                         (w/err -32001 (w/trim (str (field wr :stderr) (field wr :stdout)))
+                                                           (list (list :command (w/mb-bin ctx)) (list :kind "command") (list :retryable #f))
+                                                           "unavailable" #f)
+                                                         (let ((after (w/task-fetch ctx desktop id)))
+                                                           (if (not (field after :ok))
+                                                               (w/unavailable "created task could not be read back"
+                                                                 (list (list :task_id id)))
+                                                               (list
+                                                                 (list :status "created")
+                                                                 (list :id id)
+                                                                 (list :task (field after :task))
+                                                                 (list :revision (field after :revision))
+                                                                 (list :audit (w/audit ctx args))))))))))))))))))))))))))
+(defun w/tasks-update (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((id (w/arg-trim args :task_id)))
+          (if (= id "") (set! id (w/arg-trim args :id)) nil)
+          (if (= id "")
+              (w/invalid "task_id is required" nil)
+              (let ((cur (w/task-fetch ctx desktop id)))
+                (if (not (field cur :ok))
+                    (w/not-found "task not found in the selected Desktop lineage"
+                      (list (list :task_id id) (list :desktop (field desktop :id))))
+                    (let ((task (field cur :task)))
+                      (let ((gate (w/task-write-gate ctx (str (field task :project)) #f)))
+                        (if (not (nil? gate)) gate
+                            (let ((current-rev (w/task-revision-number cur)))
+                              (let ((expected (w/to-number (if (nil? (field args :expect_revision))
+                                                               (field args :expected_revision)
+                                                               (field args :expect_revision))
+                                                           current-rev)))
+                                (if (nil? current-rev)
+                                    (w/err -32009 "a current revision is required for a conditional update"
+                                      (list (list :task_id id) (list :revision (field cur :revision))) "conflict" #f)
+                                    (if (not (= expected current-rev))
+                                        (w/err -32009 "revision conflict; the task changed since it was read"
+                                          (list (list :task_id id) (list :expected_revision expected) (list :current_revision current-rev))
+                                          "conflict" #f)
+                                        (let ((new-status (if (nil? (field args :status)) nil (str (field args :status))))
+                                              (new-priority (if (nil? (field args :priority)) nil (w/to-number (field args :priority) nil))))
+                                          (cond
+                                            ((and (not (nil? new-status))
+                                                  (or (not (w/valid-task-status? new-status)) (= new-status "closed")))
+                                             (if (= new-status "closed")
+                                                 (w/unavailable "routine update cannot close a task; use tasks_close with sensitive approval"
+                                                   (list (list :status new-status)))
+                                                 (w/invalid (str "status must be one of open, in_progress, review, blocked, deferred, closed") nil)))
+                                            ((and (not (nil? new-priority)) (not (w/valid-priority? new-priority)))
+                                             (w/invalid "priority must be an integer from 0 to 4" nil))
+                                            (else
+                                             (let ((dry (w/arg-bool args :dry_run)))
+                                               (let ((after (w/jassoc :title (if (nil? (field args :title)) (field task :title) (str (field args :title)))
+                                                              (w/jassoc :description (let ((d (if (nil? (field args :description)) (str (field task :description)) (str (field args :description)))))
+                                                                                    (if (nil? (field args :append_notes)) d (str d (if (= d "") "" "\n") (field args :append_notes))))
+                                                              (w/jassoc :status (if (nil? new-status) (field task :status) new-status)
+                                                              (w/jassoc :priority (if (nil? new-priority) (field task :priority) new-priority)
+                                                              task))))))
+                                                 (let ((changed (or (not (nil? (field args :title)))
+                                                                    (not (nil? (field args :description)))
+                                                                    (not (nil? (field args :append_notes)))
+                                                                    (not (nil? new-status))
+                                                                    (not (nil? new-priority))
+                                                                    (not (nil? (field args :metadata))))))
+                                                   (if (not changed)
+                                                       (list (list :status "unchanged") (list :task_id id) (list :revision (field cur :revision)) (list :changes (list)) (list :dry_run dry))
+                                                       (if dry
+                                                           (list
+                                                             (list :status "proposed")
+                                                             (list :dry_run #t)
+                                                             (list :operation "update")
+                                                             (list :task_id id)
+                                                             (list :before task)
+                                                             (list :after after)
+                                                             (list :changes (list (list :field "update")))
+                                                             (list :expected_revision expected)
+                                                             (list :audit (w/audit ctx args)))
+                                                           (let ((cmd (str "update " (w/sh-quote id)
+                                                                           " --expect-revision " (str expected)
+                                                                           (if (nil? (field args :title)) "" (str " --title " (w/sh-quote (str (field args :title)))))
+                                                                           (if (nil? (field args :description)) "" (str " --description " (w/sh-quote (str (field args :description)))))
+                                                                           (if (nil? (field args :append_notes)) "" (str " --append-notes " (w/sh-quote (str (field args :append_notes)))))
+                                                                           (if (nil? new-status) "" (str " --status " (w/sh-quote new-status)))
+                                                                           (if (nil? new-priority) "" (str " --priority " (str new-priority)))
+                                                                           (if (nil? (field args :metadata)) "" (str " --metadata " (w/sh-quote (json-encode (field args :metadata))))))))
+                                                             (let ((wr (w/mb-write-run ctx desktop cmd)))
+                                                               (if (not (field wr :ok))
+                                                                   (let ((st (w/trim (str (field wr :stderr) (field wr :stdout)))))
+                                                                     (if (string-contains? st "revision conflict")
+                                                                         (w/err -32009 "revision conflict; the task changed since it was read"
+                                                                           (list (list :task_id id) (list :expected_revision expected)) "conflict" #f)
+                                                                         (w/err -32001 st (list (list :command (w/mb-bin ctx)) (list :kind "command") (list :retryable #f)) "unavailable" #f)))
+                                                                   (let ((after-fetch (w/task-fetch ctx desktop id)))
+                                                                     (list
+                                                                       (list :status "updated")
+                                                                       (list :task_id id)
+                                                                       (list :task (field after-fetch :task))
+                                                                       (list :revision (field after-fetch :revision))
+                                                                       (list :changes (list (list :field "update")))
+                                                                       (list :expected_revision expected)
+                                                                       (list :audit (w/audit ctx args)))))))))))))))))))))))))))))
+(defun w/tasks-dependency (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((action (w/arg-string args :action "add"))
+              (child (w/arg-trim args :child))
+              (parent (w/arg-trim args :parent)))
+          (cond
+            ((not (or (= action "add") (= action "remove")))
+             (w/invalid "dependency action must be add or remove" nil))
+            ((or (= child "") (= parent ""))
+             (w/invalid "child and parent are required" nil))
+            (else
+             (let ((cur (w/task-fetch ctx desktop child)))
+               (if (not (field cur :ok))
+                   (if (not (w/arg-bool args :dry_run))
+                       (w/not-found "task not found in the selected Desktop lineage" (list (list :task_id child)))
+                       (let ((project (w/opt-str args :project)))
+                         (if (nil? project) (w/not-found "task not found in the selected Desktop lineage" (list (list :task_id child)))
+                             (let ((gate (w/task-write-gate ctx project #f)))
+                               (if (not (nil? gate)) gate
+                                   (list (list :status "proposed") (list :dry_run #t) (list :operation (str "dependency_" action))
+                                         (list :child child) (list :parent parent) (list :before (list)) (list :after (list (list :depends_on_id parent)))))))))
+                   (let ((task (field cur :task)))
+                     (let ((gate (w/task-write-gate ctx (str (field task :project)) #f)))
+                       (if (not (nil? gate)) gate
+                           (let ((pcur (w/task-fetch ctx desktop parent)))
+                             (if (not (field pcur :ok))
+                                 (w/not-found "parent task not found" (list (list :task_id parent)))
+                                 (let ((ptask (field pcur :task)))
+                                   (if (not (w/task-project-allowed? ctx (field ptask :project)))
+                                       (w/denied "parent task is outside the read scope"
+                                         (list (list :parent parent) (list :project (field ptask :project))))
+                                       (let ((before (w/vec (field task :dependencies))))
+                                         (let ((after (if (= action "add")
+                                                          (append before (list (list :depends_on_id parent)))
+                                                          (filter-with 'w/dep-not-id parent before))))
+                                           (if (w/arg-bool args :dry_run)
+                                               (list (list :status "proposed") (list :dry_run #t)
+                                                     (list :operation (str "dependency_" action))
+                                                     (list :child child) (list :parent parent)
+                                                     (list :before before) (list :after after)
+                                                     (list :changes (list (list :field "dependencies" (list :before before) (list :after after)))))
+                                               (let ((wr (w/mb-write-run ctx desktop (str "dep " (if (= action "add") "add" "rm") " "
+                                                                                          (w/sh-quote child) " " (w/sh-quote parent)))))
+                                                 (if (not (field wr :ok))
+                                                     (let ((st (w/trim (str (field wr :stderr) (field wr :stdout)))))
+                                                       (if (string-contains? (w/lower st) "cycle")
+                                                           (w/err -32006 "dependency would create a cycle" (list (list :child child) (list :parent parent) (list :detail st)) "conflict" #f)
+                                                           (w/err -32001 st (list (list :command (w/mb-bin ctx)) (list :kind "command")) "unavailable" #f)))
+                                                     (let ((after-fetch (w/task-fetch ctx desktop child)))
+                                                       (list
+                                                         (list :status (if (= action "add") "dependency_added" "dependency_removed"))
+                                                         (list :child child)
+                                                         (list :parent parent)
+                                                         (list :task (field after-fetch :task))
+                                                         (list :revision (field after-fetch :revision))                                                         (list :audit (w/audit ctx args)))))))))))))))))))))))) 
+
+(defun w/dep-not-id (edge id)
+  (not (= (str (field edge :depends_on_id)) id)))
+
+(defun w/tasks-claim (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((id (w/arg-trim args :task_id)))
+          (if (= id "")
+              (w/invalid "task_id is required" nil)
+              (let ((action (w/arg-string args :action "claim")))
+                (if (not (or (= action "claim") (= action "touch") (= action "release")))
+                    (w/invalid "claim action must be claim, touch, or release" nil)
+                    (let ((cur (w/task-fetch ctx desktop id)))
+                      (if (not (field cur :ok))
+                          (w/not-found "task not found in the selected Desktop lineage" (list (list :task_id id)))
+                          (let ((task (field cur :task)))
+                            (let ((gate (w/task-write-gate ctx (str (field task :project)) #f)))
+                              (if (not (nil? gate)) gate
+                                  (let ((assignee (w/arg-string args :assignee (w/principal ctx))))
+                                    (if (w/arg-bool args :dry_run)
+                                        (list
+                                          (list :status "proposed")
+                                          (list :dry_run #t)
+                                          (list :operation action)
+                                          (list :task_id id)
+                                          (list :before (list (list :assignee (field task :assignee))))
+                                          (list :after (if (= action "release")
+                                                           (list (list :assignee nil))
+                                                           (list (list :assignee assignee)
+                                                                 (list :actor_kind (if (w/arg-bool args :human) "human" "agent"))))))
+                                        (let ((cmd (if (= action "claim")
+                                                       (str "claim " (w/sh-quote id) " --as " (w/sh-quote assignee)
+                                                            (if (w/arg-bool args :human) " --human" "")
+                                                            (if (nil? (field args :ttl_seconds)) "" (str " --ttl " (str (field args :ttl_seconds)))))
+                                                       (str action " " (w/sh-quote id) " --as " (w/sh-quote assignee)))))
+                                          (let ((wr (w/mb-write-run ctx desktop cmd)))
+                                            (if (not (field wr :ok))
+                                                (w/err -32001 (w/trim (str (field wr :stderr) (field wr :stdout)))
+                                                  (list (list :command (w/mb-bin ctx)) (list :kind "command")) "unavailable" #f)
+                                                (let ((after-fetch (w/task-fetch ctx desktop id)))
+                                                  (list
+                                                    (list :status (str action "ed"))
+                                                    (list :task_id id)
+                                                    (list :task (field after-fetch :task))
+                                                    (list :revision (field after-fetch :revision))
+                                                    (list :audit (w/audit ctx args))))))))))))))))))))) 
+
+(defun w/tasks-close (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((id (w/arg-trim args :task_id)))
+          (if (= id "")
+              (w/invalid "task_id is required" nil)
+              (let ((cur (w/task-fetch ctx desktop id)))
+                (if (not (field cur :ok))
+                    (w/not-found "task not found in the selected Desktop lineage" (list (list :task_id id)))
+                    (let ((task (field cur :task)))
+                      (let ((gate (w/task-write-gate ctx (str (field task :project)) #t)))
+                        (if (not (nil? gate)) gate
+                            (let ((approval (field args :approval)))
+                              (cond
+                                ((not (w/arg-bool args :confirm))
+                                 (w/unavailable "close requires confirm: true" nil))
+                                ((or (nil? approval)
+                                     (nil? (field approval :reason))
+                                     (nil? (field approval :approver))
+                                     (= (w/trim (str (field approval :reason))) "")
+                                     (= (w/trim (str (field approval :approver))) ""))
+                                 (w/unavailable "close requires approval.reason and approval.approver" nil))
+                                ((and (nil? (w/opt-str args :pr))
+                                      (nil? (w/opt-str args :commit))
+                                      (nil? (w/opt-str args :ack)))
+                                 (w/invalid "close requires pr, commit, or ack evidence" nil))
+                                (else
+                                 (let ((cmd (str "close " (w/sh-quote id)
+                                                 (if (nil? (field args :pr)) "" (str " --pr " (w/sh-quote (str (field args :pr)))))
+                                                 (if (nil? (field args :commit)) "" (str " --commit " (w/sh-quote (str (field args :commit)))))
+                                                 (if (nil? (field args :ack)) "" (str " --ack " (w/sh-quote (str (field args :ack)))))
+                                                 (if (nil? (field args :reason)) "" (str " --reason " (w/sh-quote (str (field args :reason))))))))
+                                   (let ((wr (w/mb-write-run ctx desktop cmd)))
+                                     (if (not (field wr :ok))
+                                         (w/err -32001 (w/trim (str (field wr :stderr) (field wr :stdout)))
+                                           (list (list :command (w/mb-bin ctx)) (list :kind "command")) "unavailable" #f)
+                                         (let ((after-fetch (w/task-fetch ctx desktop id)))
+                                           (list
+                                             (list :status "closed")
+                                             (list :task_id id)
+                                             (list :task (field after-fetch :task))
+                                             (list :revision (field after-fetch :revision))
+                                             (list :approval approval)
+                                             (list :audit (w/audit ctx args)))))))))))))))))))) 
+
+(defun w/bulk-op-name (op)
+  (let ((n (w/arg-trim op :op)))
+    (if (= n "") (w/arg-trim op :operation) n)))
+
+(defun w/bulk-one (ctx desktop op dry)
+  (let ((op2 (w/jassoc :desktop (field desktop :id) (w/jassoc :dry_run dry op))))
+    (let ((name (w/bulk-op-name op)))
+      (cond
+        ((= name "create") (w/tasks-create ctx op2))
+        ((= name "update") (w/tasks-update ctx op2))
+        ((= name "move") (w/tasks-move ctx op2))
+        ((= name "dependency") (w/tasks-dependency ctx op2))
+        ((or (= name "claim") (= name "touch") (= name "release"))
+         (w/tasks-claim ctx (w/jassoc :action name op2)))
+        ((or (= name "close") (= name "supersede") (= name "merge") (= name "delete") (= name "migrate") (= name "project_rm"))
+         (w/unavailable (str "bulk " name " is sensitive and is not accepted") (list (list :op name))))
+        (else (w/invalid (str "unknown bulk op " name) nil))))))
+
+(defun w/bulk-preview-list (ctx desktop ops)
+  (if (nil? ops)
+      (list)
+      (cons (w/bulk-one ctx desktop (first ops) #t)
+            (w/bulk-preview-list ctx desktop (rest ops)))))
+
+(defun w/bulk-apply-list (ctx desktop ops applied)
+  (if (nil? ops)
+      (list (list :status "applied") (list :dry_run #f) (list :applied applied))
+      (let ((r (w/bulk-one ctx desktop (first ops) #f)))
+        (if (w/err? r)
+            (list (list :status "partial") (list :dry_run #f) (list :applied applied)
+                  (list :failed_index (w/count applied)) (list :error r))
+            (w/bulk-apply-list ctx desktop (rest ops) (append applied (list r)))))))
+
+(defun w/tasks-bulk (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((ops (if (not (nil? (field args :operations)))
+                       (field args :operations)
+                       (field args :ops))))
+          (cond
+            ((or (nil? ops) (= (w/count ops) 0))
+             (w/invalid "operations[] is required" nil))
+            ((> (w/count ops) 20)
+             (w/invalid "bulk grooming is limited to 20 operations" nil))
+            (else
+             (let ((dry (not (= (field args :dry_run) #f))))
+               (if (and (not dry) (not (w/arg-bool args :confirm)))
+                   (w/unavailable "bulk apply requires confirm: true and dry_run: false" nil)
+                   (if dry
+                       (list
+                         (list :status "proposed")
+                         (list :dry_run #t)
+                         (list :count (w/count ops))
+                         (list :operations (w/bulk-preview-list ctx desktop ops))
+                         (list :audit (w/audit ctx args)))
+                       (let ((res (w/bulk-apply-list ctx desktop ops (list))))
+                         (w/jassoc :count (w/count (field res :applied))
+                                (w/jassoc :audit (w/audit ctx args) res))))))))))))
+
+(defun w/tasks-propose (ctx args)
+  (let ((ops (if (not (nil? (field args :operations)))
+                 (field args :operations)
+                 (list (if (not (nil? (field args :operation))) (field args :operation) args)))))
+    (w/tasks-bulk ctx (w/jassoc :operations ops (w/jassoc :dry_run #t args)))))
+
+;;; ---------------------------------------------------------------------------
+;;; docs and sheets writes
+
+(defun w/docs-call (ctx method path body)
+  (let ((origin (w/docs-origin ctx))
+        (desktop (w/docs-desktop ctx)))
+    (let ((url (str origin path))
+          (hdr (str "x-fungos-desktop: " desktop)))
+      (let ((r (w/exec
+                  (str "mkdir -p \"$HOME/.cache/mcp-tmp\"; tmp=$(mktemp \"$HOME/.cache/mcp-tmp/r.XXXXXX\"); tmp2=$(mktemp \"$HOME/.cache/mcp-tmp/r.XXXXXX\"); trap 'rm -f \"$tmp\" \"$tmp2\"' EXIT; "
+                       "code=$(curl -sS --max-time 20 -X " (w/sh-quote method)
+                       " -o \"$tmp\" -w '%{http_code}' "
+                       "-H 'content-type: application/json' "
+                       "-H " (w/sh-quote hdr) " -H 'accept: application/json' "
+                       (if (nil? body) "" (str "-d " (w/sh-quote (json-encode body)) " "))
+                       (w/sh-quote url) " 2>\"$tmp2\") || { cat \"$tmp2\" >&2; exit 7; }; "
+                       "printf '%s\n' \"$code\"; cat \"$tmp\""))))
+        (if (not (field r :ok))
+            (list (list :ok #f) (list :error (w/err -32000 "fetch failed" nil "unavailable" #f)))
+            (let ((lines (string-split (field r :stdout) "\n")))
+              (let ((status-text (w/trim (first lines)))
+                    (body-text (w/join "\n" (rest lines))))
+                (let ((status (w/to-number status-text 0)))
+                  (let ((parsed (if (= (w/trim body-text) "")
+                                    nil
+                                    (let ((p (try-eval (list 'json-decode body-text))))
+                                      (if (ok? p) (value p) (list (list :error body-text)))))))
+                    (list (list :ok #t) (list :status status) (list :body parsed)))))))))))
+(defun w/docs-error-body (status body)
+  (w/err (cond ((= status 409) -32010) ((= status 404) -32005) (else -32004))
+    (let ((m (if (nil? body) nil (field body :error))))
+      (if (nil? m) (str "Docs surface HTTP " status) (str m)))
+    (list (list :status status) (list :body body))
+    "unavailable" #f))
+
+(defun w/docs-check-response (r)
+  (if (not (field r :ok))
+      (field r :error)
+      (let ((status (field r :status)) (body (field r :body)))
+        (if (not (and (>= status 200) (< status 300)))
+            (w/docs-error-body status body)
+            body))))
+
+(defun w/docs-require-write (ctx)
+  (if (= (w/env ctx :allow_write "1") "1")
+      nil
+      (w/unavailable "write operations are disabled for this connector" nil)))
+
+(defun w/docs-write-desktop (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((okd (w/docs-desktop-ok desktop ctx)))
+          (if (= okd #t) desktop okd)))))
+
+(defun w/docs-create-sample (ctx args)
+  (let ((desktop (w/docs-write-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((gate (w/docs-require-write ctx)))
+          (if (not (nil? gate))
+              gate
+              (let ((body (w/docs-check-response (w/docs-call ctx "POST" "/api/sample" (list)))))
+                (if (w/err? body)
+                    body
+                    (list
+                      (list :provider "docs")
+                      (list :status "created_sample")
+                      (list :desktop (w/docs-desktop ctx))
+                      (list :doc body)))))))))
+
+(defun w/block-id (block)
+  (if (nil? block) "" (str (field block :id))))
+
+(defun w/block-find-index (blocks id idx)
+  (if (nil? blocks)
+      -1
+      (if (= (w/block-id (first blocks)) id)
+          idx
+          (w/block-find-index (rest blocks) id (+ idx 1)))))
+
+(defun w/list-replace-at (xs idx value)
+  (if (nil? xs)
+      (list)
+      (if (= idx 0)
+          (cons value (rest xs))
+          (cons (first xs) (w/list-replace-at (rest xs) (- idx 1) value)))))
+
+(defun w/list-remove-at (xs idx)
+  (if (nil? xs)
+      (list)
+      (if (= idx 0)
+          (rest xs)
+          (cons (first xs) (w/list-remove-at (rest xs) (- idx 1))))))
+
+(defun w/list-insert-at (xs idx value)
+  (if (= idx 0)
+      (cons value xs)
+      (if (nil? xs)
+          (list value)
+          (cons (first xs) (w/list-insert-at (rest xs) (- idx 1) value)))))
+
+(defun w/clamp-index (idx maxv)
+  (w/max 0 (w/min idx maxv)))
+
+(defun w/normalize-block (block idx)
+  (if (nil? block)
+      (w/invalid (str "block " idx " is invalid") nil)
+      (let ((id (w/head (str (field block :id)) 120))
+            (type (w/arg-string block :type "")))
+        (cond
+          ((= id "") (w/invalid (str "block " idx " needs id") nil))
+          ((= type "heading")
+           (let ((level (w/to-number (field block :level) 2)))
+             (if (or (< level 1) (> level 6))
+                 (w/invalid "heading level must be 1-6" nil)
+                 (list (list :type "heading") (list :id id) (list :level level)
+                       (list :text (w/head (w/arg-string block :text "") 20000))))))
+          ((= type "paragraph")
+           (list (list :type "paragraph") (list :id id) (list :text (w/head (w/arg-string block :text "") 20000))))
+          ((= type "sheet")
+           (let ((ref (w/arg-string block :sheet_ref "")))
+             (if (or (not (w/prefix? ref "sheets/")) (string-contains? ref ".."))
+                 (w/invalid "sheet_ref must be a sheets/ VFS path" nil)
+                 (list (list :type "sheet") (list :id id) (list :sheet_ref ref)
+                       (list :title (w/head (w/arg-string block :title "Sheet") 120))))))
+          (else (w/invalid (str "unsupported block type " type) nil))))))
+
+(defun w/block-apply-one (blocks op)
+  (let ((kind (w/arg-string op :op "")))
+    (cond
+      ((or (= kind "replace") (= kind "remove"))
+       (let ((id (w/arg-string op :block_id "")))
+         (let ((idx (w/block-find-index blocks id 0)))
+           (if (< idx 0)
+               (w/not-found (str "block not found: " id) (list (list :block_id id)))
+               (if (= kind "remove")
+                   (w/list-remove-at blocks idx)
+                   (let ((nb (w/normalize-block (field op :block) idx)))
+                     (if (w/err? nb) nb (w/list-replace-at blocks idx nb))))))))
+      ((= kind "insert")
+       (let ((idx (w/clamp-index (w/to-number (field op :index) (w/count blocks)) (w/count blocks))))
+         (let ((nb (w/normalize-block (field op :block) idx)))
+           (if (w/err? nb) nb (w/list-insert-at blocks idx nb)))))
+      (else (w/invalid (str "unsupported block op " kind) nil)))))
+
+(defun w/block-apply-ops (blocks ops)
+  (if (nil? ops)
+      blocks
+      (let ((next (w/block-apply-one blocks (first ops))))
+        (if (w/err? next)
+            next
+            (w/block-apply-ops next (rest ops))))))
+
+(defun w/docs-edit-blocks (ctx args)
+  (let ((desktop (w/docs-write-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((gate (w/docs-require-write ctx)))
+          (if (not (nil? gate)) gate
+              (let ((id (w/arg-trim args :doc_id))
+                    (ops (field args :operations)))
+                (cond
+                  ((or (= id "") (string-contains? id "/") (string-contains? id "?") (string-contains? id "#"))
+                   (w/invalid "doc_id is required" nil))
+                  ((or (nil? ops) (> (w/count ops) 50))
+                   (w/invalid "1-50 block operations are required" nil))
+                  (else
+                   (let ((r (w/docs-get ctx (str "/api/docs/" (w/url-encode id)))))
+                     (if (not (field r :ok))
+                         (field r :error)
+                         (let ((status (field r :status)) (doc (field r :body)))
+                           (if (not (and (>= status 200) (< status 300)))
+                               (w/docs-error-body status doc)
+                               (let ((base (w/opt-str args :base_content_id)))
+                                 (if (and (not (nil? base)) (not (= base (str (field doc :content_id)))))
+                                     (w/err -32010 "document changed; reload before editing"
+                                       (list (list :expected base) (list :actual (field doc :content_id))) "conflict" #f)
+                                     (let ((blocks (w/block-apply-ops (w/vec (field doc :blocks)) ops)))
+                                       (if (w/err? blocks)
+                                           blocks
+                                           (if (> (w/count blocks) 200)
+                                               (w/unavailable "document block limit exceeded" nil)
+                                               (let ((body (list
+                                                              (list :base_content_id (field doc :content_id))
+                                                              (list :doc (list
+                                                                           (list :schema (if (nil? (field doc :schema)) "fungos.doc/browser@1" (field doc :schema)))
+                                                                           (list :id (field doc :id))
+                                                                           (list :title (field doc :title))
+                                                                           (list :blocks blocks)
+                                                                           (list :updated_at_ms (field doc :updated_at_ms)))))))
+                                                 (let ((saved (w/docs-check-response
+                                                                (w/docs-call ctx "PUT" (str "/api/docs/" (w/url-encode id)) body))))
+                                                   (if (w/err? saved)
+                                                       saved
+                                                       (list
+                                                         (list :provider "docs")
+                                                         (list :status "updated")
+                                                         (list :desktop (w/docs-desktop ctx))
+                                                         (list :doc saved)
+                                                         (list :operations (w/count ops)))))))))))))))))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; VFS write/search/get + staged uploads + media projections
+
+(defun w/vfs-desktop (ctx args)
+  (let ((desktop (w/resolve-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((root (w/vfs-root desktop)))
+          (if (w/err? root)
+              root
+              (w/jassoc :root root desktop))))))
+
+(defun w/digest-canonical (value)
+  (let ((raw (w/trim (str value))))
+    (cond
+      ((w/prefix? (w/lower raw) "blake3:") (str "blake3:" (w/lower (string-join (drop 7 (string-chars raw)) ""))))
+      ((w/prefix? (w/lower raw) "sha256:") (str "sha256:" (w/lower (string-join (drop 7 (string-chars raw)) ""))))
+      ((= (length (string-chars raw)) 64) (str "sha256:" (w/lower raw)))
+      (else nil))))
+
+(defun w/vfs-get-path (ctx desktop args)
+  (let ((raw (w/opt-str args :path)))
+    (if (not (nil? raw))
+        (w/safe-path raw)
+        (let ((digest (or (w/opt-str args :digest)
+                          (w/opt-str args :cid)
+                          (w/opt-str args :content_id)
+                          (w/opt-str args :sha256))))
+          (if (nil? digest)
+              (w/invalid "path or digest is required" nil)
+              (let ((canon (w/digest-canonical digest)))
+                (if (nil? canon)
+                    (w/invalid "digest must be blake3:<64 hex> or sha256:<64 hex>" nil)
+                    (let ((r (w/vfs-run ctx desktop (str "resolve " (w/sh-quote canon) " --json"))))
+                      (if (field r :ok)
+                          (let ((entry (w/json-or-nil (w/trim (field r :stdout)))))
+                            (if (nil? entry)
+                                (w/unavailable "VFS resolve returned invalid JSON" nil)
+                                (w/safe-path (str (field entry :path)))))
+                          (w/not-found "no authorized path in this Desktop references that digest"
+                            (list (list :desktop (field desktop :id)) (list :digest canon)))))))))))) 
+
+(defun w/vfs-get (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((path (w/vfs-get-path ctx desktop args)))
+          (if (w/err? path)
+              path
+              (let ((res (w/vfs-stat-value ctx desktop path)))
+                (if (w/err? res)
+                    res
+                    (if (not (field res :found))
+                        (w/not-found "VFS path not found" (list (list :desktop (field desktop :id)) (list :path path)))
+                        (let ((stat (field res :value)))
+                          (let ((size (w/to-number (field stat :size) 0)))
+                            (let ((mime (if (nil? (field stat :media_type))
+                                            (w/guess-mime path)
+                                            (str (field stat :media_type)))))
+                              (if (> size 8388608)
+                                  (w/unavailable "artifact exceeds the read bound"
+                                    (list (list :path path) (list :size size) (list :limit 8388608)))
+                                  (let ((r (w/vfs-read-base64 ctx desktop path)))
+                                    (if (not (field r :ok))
+                                        (w/unavailable "VFS get failed"
+                                          (list (list :desktop (field desktop :id))
+                                                (list :path path)
+                                                (list :detail (w/tail (str (field r :stderr) (field r :stdout)) 500))))
+                                        (let ((lines (string-split (w/trim (field r :stdout)) "\n")))
+                                          (let ((data (first lines)) (checksum (nth 1 lines)))
+                                            (let ((link (list
+                                                          (list :type "resource_link")
+                                                          (list :uri (str "vfs://" (field desktop :id) "/" path))
+                                                          (list :name (w/last-segment path))
+                                                          (list :description "Authorized artifact")
+                                                          (list :mimeType mime)
+                                                          (list :size size))))
+                                              (list
+                                                (list :provider "vfs")
+                                                (list :operation "get")
+                                                (list :desktop (field desktop :id))
+                                                (list :path path)
+                                                (list :content_id (field stat :content_id))
+                                                (list :media_type mime)
+                                                (list :size size)
+                                                (list :sha256 checksum)
+                                                (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
+                                                (list :__content (if (w/prefix? mime "image/")
+                                                                     (list (list (list :type "image") (list :data data) (list :mimeType mime)) link)
+                                                                     (list link)))))))))))))))))))))
+
+(defun w/vfs-search (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((query (w/arg-trim args :query)))
+          (if (= query "")
+              (w/invalid "query is required" nil)
+              (if (> (length (string-chars query)) 256)
+                  (w/invalid "query is bounded to 256 characters" nil)
+                  (let ((limit (w/max 1 (w/min (w/to-number (field args :limit) 50) 200))))
+                    (let ((r (w/vfs-run ctx desktop (str "find " (w/sh-quote query) " --limit " (str limit) " --json"))))
+                      (if (not (field r :ok))
+                          (let ((detail (str (field r :stderr) (field r :stdout))))
+                            (if (or (string-contains? (w/lower detail) "not found")
+                                    (string-contains? (w/lower detail) "no such")
+                                    (string-contains? (w/lower detail) "missing"))
+                                (list (list :provider "vfs") (list :desktop (field desktop :id)) (list :query query)
+                                      (list :matches (list)) (list :truncated #f))
+                                (w/unavailable "VFS search failed"
+                                  (list (list :desktop (field desktop :id)) (list :detail (w/tail detail 500))))))
+                          (let ((entries (w/json-or-nil (w/trim (field r :stdout)))))
+                            (let ((rows (w/vec (if (nil? entries) (list) entries))))
+                              (let ((matches (w/vfs-ref-entries (w/take-safe limit rows) desktop)))
+                                (list
+                                  (list :provider "vfs")
+                                  (list :desktop (field desktop :id))
+                                  (list :query query)
+                                  (list :matches (w/vec matches))
+                                  (list :truncated (>= (w/count rows) limit)))))))))))))))
+
+(defun w/vfs-mkdir (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((path (w/safe-path (field args :path))))
+          (if (w/err? path)
+              path
+              (let ((existing (w/vfs-stat-value ctx desktop path)))
+                (if (and (not (w/err? existing)) (field existing :found))
+                    (let ((stat (field existing :value)))
+                      (list (list :provider "vfs")
+                            (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
+                            (list :desktop (field desktop :id))
+                            (list :path path)
+                            (list :content_id (field stat :content_id))
+                            (list :status "exists")))
+                    (let ((r (w/vfs-run ctx desktop (str "mkdir " (w/sh-quote path)))))
+                      (if (not (field r :ok))
+                          (w/unavailable "VFS mkdir failed"
+                            (list (list :desktop (field desktop :id)) (list :path path)
+                                  (list :detail (w/tail (str (field r :stderr) (field r :stdout)) 500))))
+                          (list (list :provider "vfs")
+                                (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
+                                (list :desktop (field desktop :id))
+                                (list :path path)
+                                (list :content_id nil)
+                                (list :status "created")))))))))))
+
+(defun w/vfs-create-b64 (ctx desktop args b64 media-type)
+  (let ((path (w/safe-path (field args :path))))
+    (if (w/err? path)
+        path
+        (let ((existing (w/vfs-stat-value ctx desktop path)))
+          (if (and (not (w/err? existing)) (field existing :found))
+              (let ((stat (field existing :value)))
+                (w/err -32009 "artifact already exists; create-only writes do not overwrite"
+                  (list (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
+                        (list :desktop (field desktop :id)) (list :path path)
+                        (list :content_id (field stat :content_id)) (list :existing stat))
+                  "conflict" #f))
+              (let ((bin (w/env ctx :vfs_bin "fungos-vfs"))
+                    (root (field desktop :root))
+                    (actor (str "mcp:" (w/principal ctx))))
+                (let ((r (w/exec (str "mkdir -p \"$HOME/.cache/mcp-tmp\" && tmp=$(mktemp \"$HOME/.cache/mcp-tmp/put.XXXXXX\") && trap 'rm -f \"$tmp\"' EXIT; "
+                                        "printf '%s' " (w/sh-quote b64) " | base64 -d > \"$tmp\" || exit 11; "
+                                        "sz=$(wc -c < \"$tmp\"); "
+                                        "if [ \"$sz\" -gt 8388608 ]; then echo TOO_LARGE:$sz; exit 12; fi; "
+                                        (w/sh-quote bin) " --root " (w/sh-quote root)
+                                        " put \"$tmp\" " (w/sh-quote path)
+                                        " --media-type " (w/sh-quote media-type)
+                                        " --actor " (w/sh-quote actor) " 2>&1"))))
+                  (if (not (field r :ok))
+                      (let ((out (w/trim (str (field r :stderr) (field r :stdout)))))
+                        (if (string-contains? out "TOO_LARGE:")
+                            (w/unavailable "artifact is too large for an inline write"
+                              (list (list :limit 8388608) (list :detail out)))
+                            (w/unavailable "VFS write failed"
+                              (list (list :desktop (field desktop :id)) (list :path path)
+                                    (list :detail (w/tail out 500))))))
+                      (let ((receipt (w/json-or-nil (w/trim (field r :stdout)))))
+                        (let ((after (w/vfs-stat-value ctx desktop path)))
+                          (let ((stat (if (and (not (w/err? after)) (field after :found)) (field after :value) nil)))
+                            (list
+                              (list :provider "vfs")
+                              (list :status "created")
+                              (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
+                              (list :desktop (field desktop :id))
+                              (list :path path)
+                              (list :content_id (if (nil? receipt) (if (nil? stat) nil (field stat :content_id)) (field receipt :content_id)))
+                              (list :receipt (if (nil? receipt) nil (w/jassoc :desktop (field desktop :id) (w/jassoc :actor actor receipt))))
+                              (list :provenance (list (list :principal (w/principal ctx))
+                                                      (list :desktop (field desktop :id))
+                                                      (list :image "mycelium-mcp")
+                                                      (list :at (w/now-iso)))))))))))))))) 
+
+(defun w/base64-encode-text (text)
+  (let ((r (w/exec (str "printf '%s' " (w/sh-quote (str text)) " | base64 | tr -d '\\n'"))))
+    (if (field r :ok) (w/trim (field r :stdout)) "")))
+
+(defun w/vfs-write (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((text (if (nil? (field args :text)) "" (str (field args :text)))))
+          (if (= text "")
+              (w/invalid "text is required" nil)
+              (let ((media (w/arg-string args :media_type "text/plain")))
+                (w/vfs-create-b64 ctx desktop args (w/base64-encode-text text) media)))))))
+
+(defun w/vfs-upload (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((raw (if (nil? (field args :content_base64)) "" (str (field args :content_base64)))))
+          (if (= raw "")
+              (w/invalid "content_base64 is required" nil)
+              (let ((approx (w/to-number (w/trim (let ((r (w/exec (str "printf '%s' " (w/sh-quote raw) " | base64 -d 2>/dev/null | wc -c")))) (if (field r :ok) (field r :stdout) "0"))) 0)))
+                (if (> approx 8388608)
+                    (let ((path (w/safe-path (field args :path))))
+                      (if (w/err? path)
+                          path
+                          (list
+                            (list :provider "vfs")
+                            (list :desktop (field desktop :id))
+                            (list :status "upload_required")
+                            (list :mode "staged")
+                            (list :limit 8388608)
+                            (list :size approx)
+                            (list :chunk_size 65536)
+                            (list :max_bytes 67108864)
+                            (list :tools (list (list :begin "vfs_upload_begin") (list :chunk "vfs_upload_chunk")
+                                               (list :status "vfs_upload_status") (list :finalize "vfs_upload_finalize")
+                                               (list :abort "vfs_upload_abort")))
+                            (list :next (list (list :tool "vfs_upload_begin")
+                                              (list :arguments (list (list :desktop (field desktop :id))
+                                                                     (list :path path)
+                                                                     (list :media_type (w/arg-string args :media_type (w/guess-mime path)))
+                                                                     (list :size approx))))))))
+                    (let ((media (w/arg-string args :media_type (w/guess-mime (w/arg-string args :path "")))))
+                      (w/vfs-create-b64 ctx desktop args raw media))))))))) 
+
+;;; staged uploads
+
+(defun w/upload-dir (ctx)
+  (str (w/state-dir (field ctx :env)) "/uploads"))
+
+(defun w/upload-meta-path (ctx id)
+  (str (w/upload-dir ctx) "/" id ".json"))
+
+(defun w/upload-data-path (ctx id)
+  (str (w/upload-dir ctx) "/" id ".bin"))
+
+(defun w/upload-id-valid? (id)
+  (let ((r (w/exec (str "printf '%s' " (w/sh-quote (str id)) " | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$'"))))
+    (field r :ok)))
+
+(defun w/upload-load (ctx id)
+  (if (not (w/upload-id-valid? id))
+      (w/invalid "upload_id is not a staged upload handle" (list (list :upload_id id)))
+      (let ((meta (w/json-or-nil (w/read-file (w/upload-meta-path ctx id)))))
+        (if (nil? meta)
+            (w/not-found "staged upload not found; it may have expired or been aborted" (list (list :upload_id id)))
+            meta))))
+
+(defun w/upload-check (ctx desktop meta id)
+  (cond
+    ((w/err? meta) meta)
+    ((not (= (str (field meta :principal)) (w/principal ctx)))
+     (w/denied "staged upload belongs to another principal" (list (list :upload_id id))))
+    ((or (not (= (str (field meta :desktop)) (field desktop :id)))
+         (not (= (str (field meta :root)) (field desktop :root))))
+     (w/denied "staged upload belongs to another Desktop" (list (list :upload_id id))))
+    (else nil)))
+
+(defun w/vfs-upload-begin (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((path (w/safe-path (field args :path))))
+          (if (w/err? path)
+              path
+              (let ((size (w/to-number (field args :size) nil)))
+                (cond
+                  ((or (nil? size) (< size 0)) (w/invalid "size must be a non-negative integer byte count" nil))
+                  ((> size 67108864) (w/unavailable "artifact exceeds the staged upload quota" (list (list :size size) (list :limit 67108864))))
+                  (else
+                   (let ((existing (w/vfs-stat-value ctx desktop path)))
+                     (if (and (not (w/err? existing)) (field existing :found))
+                         (w/err -32009 "artifact already exists; staged uploads do not overwrite"
+                           (list (list :desktop (field desktop :id)) (list :path path)) "conflict" #f)
+                         (let ((id (w/trim (let ((r (w/exec "cat /proc/sys/kernel/random/uuid"))) (if (field r :ok) (field r :stdout) "")))))
+                           (let ((now (w/now-ms))
+                                 (media (w/arg-string args :media_type (w/guess-mime path)))
+                                 (sha (w/opt-str args :expected_sha256)))
+                             (if (and (not (nil? sha)) (not (= (length (string-chars sha)) 64)))
+                                 (w/invalid "expected_sha256 must be 64 lowercase hex characters" nil)
+                                 (let ((meta (list
+                                               (list :schema "mycelium.vfs.upload.v1")
+                                               (list :upload_id id)
+                                               (list :principal (w/principal ctx))
+                                               (list :desktop (field desktop :id))
+                                               (list :root (field desktop :root))
+                                               (list :path path)
+                                               (list :media_type media)
+                                               (list :size size)
+                                               (list :expected_sha256 sha)
+                                               (list :state "staging")
+                                               (list :created_at_ms now)
+                                               (list :expires_at_ms (+ now 3600000))
+                                               (list :receipt nil))))
+                                   (let ((write (w/exec (str "mkdir -p " (w/sh-quote (w/upload-dir ctx)) " && : > " (w/sh-quote (w/upload-data-path ctx id))
+                                                               " && printf '%s' " (w/sh-quote (json-encode meta)) " > " (w/sh-quote (w/upload-meta-path ctx id))))))
+                                     (if (not (field write :ok))
+                                         (w/unavailable "staged upload could not be created" (list (list :detail (w/tail (str (field write :stderr) (field write :stdout)) 500))))
+                                         (list
+                                           (list :provider "vfs") (list :status "staging") (list :upload_id id)
+                                           (list :desktop (field desktop :id)) (list :path path)
+                                           (list :media_type media) (list :size size)
+                                           (list :chunk_size 65536) (list :max_bytes 67108864)
+                                           (list :expected_sha256 sha) (list :received 0) (list :next_offset 0)
+                                           (list :expires_at (w/now-iso)))))))))))))))))))
+(defun w/vfs-upload-chunk (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((id (str (if (nil? (field args :upload_id)) "" (field args :upload_id)))))
+          (let ((meta (w/upload-load ctx id)))
+            (let ((bad (w/upload-check ctx desktop meta id)))
+              (if (not (nil? bad)) bad
+                  (if (not (= (str (field meta :state)) "staging"))
+                      (w/err -32009 "staged upload is already committed" (list (list :upload_id id)) "conflict" #f)
+                      (let ((raw (if (nil? (field args :content_base64)) "" (str (field args :content_base64)))))
+                        (if (= raw "")
+                            (w/invalid "content_base64 is required" nil)
+                            (let ((offset (w/to-number (field args :offset) nil)))
+                              (if (or (nil? offset) (< offset 0))
+                                  (w/invalid "offset must be a non-negative integer" nil)
+                                  (let ((r (w/exec (str "mkdir -p \"$HOME/.cache/mcp-tmp\" && tmp=$(mktemp \"$HOME/.cache/mcp-tmp/chunk.XXXXXX\") && trap 'rm -f \"$tmp\"' EXIT; "
+                                                          "printf '%s' " (w/sh-quote raw) " | base64 -d > \"$tmp\" 2>/dev/null || exit 11; "
+                                                          "n=$(wc -c < \"$tmp\"); if [ \"$n\" -gt 65536 ]; then echo CHUNK_TOO_BIG; exit 12; fi; "
+                                                          "cur=$(wc -c < " (w/sh-quote (w/upload-data-path ctx id)) " 2>/dev/null || echo 0); "
+                                                          "off=" (str offset) "; sz=" (str (field meta :size)) "; "
+                                                          "if [ $((off + n)) -gt $sz ]; then echo EXCEEDS_SIZE; exit 13; fi; "
+                                                          "if [ \"$off\" -gt \"$cur\" ]; then echo OUT_OF_ORDER:$cur; exit 14; fi; "
+                                                          "if [ \"$off\" -lt \"$cur\" ]; then echo REPLAYED:$cur; exit 15; fi; "
+                                                          "dd if=\"$tmp\" of=" (w/sh-quote (w/upload-data-path ctx id)) " bs=1 seek=\"$off\" conv=notrunc 2>/dev/null || exit 16; "
+                                                          "wc -c < " (w/sh-quote (w/upload-data-path ctx id)) " 2>/dev/null"))))
+                                (if (not (field r :ok))
+                                    (let ((out (w/trim (str (field r :stderr) (field r :stdout)))))
+                                      (cond
+                                        ((string-contains? out "EXCEEDS_SIZE") (w/invalid "chunk exceeds the declared upload size" (list (list :offset offset) (list :size (field meta :size)))))
+                                        ((string-contains? out "CHUNK_TOO_BIG") (w/invalid "chunk exceeds the bounded byte size" nil))
+                                        ((string-contains? out "OUT_OF_ORDER") (w/err -32009 "chunk is out of order; resume at next_offset" (list (list :upload_id id) (list :offset offset) (list :detail out)) "conflict" #f))
+                                        ((string-contains? out "REPLAYED") (list (list :provider "vfs") (list :status "staging") (list :upload_id id) (list :replayed #t)))
+                                        (else (w/unavailable "staged upload chunk failed" (list (list :detail (w/tail out 500)))))))
+                                    (let ((received (w/to-number (w/trim (field r :stdout)) 0)))
+                                      (list
+                                        (list :provider "vfs") (list :status "staging") (list :upload_id id)
+                                        (list :received received) (list :next_offset received)
+                                        (list :remaining (- (w/to-number (field meta :size) 0) received))
+                                        (list :complete (= received (w/to-number (field meta :size) 0)))
+                                        (list :replayed #f)))))))))))))))))
+
+(defun w/vfs-upload-status (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((id (str (if (nil? (field args :upload_id)) "" (field args :upload_id)))))
+          (let ((meta (w/upload-load ctx id)))
+            (let ((bad (w/upload-check ctx desktop meta id)))
+              (if (not (nil? bad)) bad
+                  (if (and (= (str (field meta :state)) "committed") (not (nil? (field meta :receipt))))
+                      (w/jassoc :status "committed" (w/jassoc :committed #t (w/jassoc :idempotent_replay #t (field meta :receipt))))
+                      (let ((r (w/exec (str "wc -c < " (w/sh-quote (w/upload-data-path ctx id)) " 2>/dev/null"))))
+                        (if (not (field r :ok))
+                            (w/not-found "staged upload data is missing; start a new upload" (list (list :upload_id id)))
+                            (let ((received (w/to-number (w/trim (field r :stdout)) 0)))
+                              (list
+                                (list :provider "vfs") (list :status "staging") (list :upload_id id)
+                                (list :desktop (field meta :desktop)) (list :path (field meta :path))
+                                (list :media_type (field meta :media_type)) (list :size (field meta :size))
+                                (list :chunk_size 65536) (list :expected_sha256 (field meta :expected_sha256))
+                                (list :received received) (list :next_offset received)
+                                (list :remaining (w/max 0 (- (w/to-number (field meta :size) 0) received)))
+                                (list :complete (= received (w/to-number (field meta :size) 0)))))))))))))))
+(defun w/vfs-upload-finalize (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((id (str (if (nil? (field args :upload_id)) "" (field args :upload_id)))))
+          (let ((meta (w/upload-load ctx id)))
+            (let ((bad (w/upload-check ctx desktop meta id)))
+              (if (not (nil? bad)) bad
+                  (if (and (= (str (field meta :state)) "committed") (not (nil? (field meta :receipt))))
+                      (w/jassoc :idempotent_replay #t (field meta :receipt))
+                      (let ((data (w/upload-data-path ctx id)))
+                        (let ((sz-r (w/exec (str "wc -c < " (w/sh-quote data) " 2>/dev/null"))))
+                          (if (not (field sz-r :ok))
+                              (w/not-found "staged upload data is missing; start a new upload" (list (list :upload_id id)))
+                              (let ((received (w/to-number (w/trim (field sz-r :stdout)) 0))
+                                    (expected (w/to-number (field meta :size) 0)))
+                                (if (not (= received expected))
+                                    (w/err -32010 "staged upload is incomplete"
+                                      (list (list :upload_id id) (list :received received) (list :size expected) (list :next_offset received))
+                                      "conflict" #f)
+                                    (let ((sha-r (w/exec (str "sha256sum " (w/sh-quote data) " | cut -d' ' -f1"))))
+                                      (if (not (field sha-r :ok))
+                                          (w/unavailable "staged upload digest failed" nil)
+                                          (let ((actual (w/trim (field sha-r :stdout))))
+                                            (let ((expected-sha (let ((v (w/opt-str meta :expected_sha256))) (if (not (nil? v)) v (w/opt-str args :expected_sha256)))))
+                                              (if (and (not (nil? expected-sha)) (not (= expected-sha actual)))
+                                                  (w/err -32010 "staged upload digest does not match"
+                                                    (list (list :upload_id id) (list :expected_sha256 expected-sha) (list :actual_sha256 actual))
+                                                    "conflict" #f)
+                                                  (let ((existing (w/vfs-stat-value ctx desktop (str (field meta :path)))))
+                                                    (if (and (not (w/err? existing)) (field existing :found))
+                                                        (w/err -32009 "artifact already exists; staged finalize does not overwrite"
+                                                          (list (list :desktop (field desktop :id)) (list :path (field meta :path))) "conflict" #f)
+                                                        (let ((put-r (w/vfs-run ctx desktop (str "put " (w/sh-quote data) " " (w/sh-quote (str (field meta :path)))
+                                                                                                  " --media-type " (w/sh-quote (str (field meta :media_type)))
+                                                                                                  " --actor " (w/sh-quote (str "mcp:" (w/principal ctx))))))))
+                                                          (if (not (field put-r :ok))
+                                                              (w/unavailable "VFS staged finalize failed"
+                                                                (list (list :desktop (field desktop :id)) (list :path (field meta :path))
+                                                                      (list :detail (w/tail (str (field put-r :stderr) (field put-r :stdout)) 500))))
+                                                              (let ((receipt (w/json-or-nil (w/trim (field put-r :stdout)))))
+                                                                (let ((value (list
+                                                                               (list :provider "vfs")
+                                                                               (list :status "created")
+                                                                               (list :upload_id id)
+                                                                               (list :vfs_ref (str "vfs://" (field desktop :id) "/" (field meta :path)))
+                                                                               (list :desktop (field desktop :id))
+                                                                               (list :path (field meta :path))
+                                                                               (list :content_id (if (nil? receipt) nil (field receipt :content_id)))
+                                                                               (list :size expected)
+                                                                               (list :sha256 actual)
+                                                                               (list :media_type (field meta :media_type))
+                                                                               (list :receipt receipt)
+                                                                               (list :provenance (list (list :principal (w/principal ctx))
+                                                                                                       (list :desktop (field desktop :id))
+                                                                                                       (list :image "mycelium-mcp")
+                                                                                                       (list :at (w/now-iso)))))))
+                                                                  (let ((new-meta (w/jassoc :state "committed"
+                                                                                    (w/jassoc :receipt value
+                                                                                              (w/jassoc :committed_at_ms (w/now-ms) meta)))))
+                                                                    (w/exec (str "printf '%s' " (w/sh-quote (json-encode new-meta)) " > " (w/sh-quote (w/upload-meta-path ctx id))
+                                                                                 " && rm -f " (w/sh-quote data)))
+                                                                    value)))))))))))))))))))))))) 
+
+(defun w/vfs-upload-abort (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((id (str (if (nil? (field args :upload_id)) "" (field args :upload_id)))))
+          (let ((meta (w/upload-load ctx id)))
+            (let ((bad (w/upload-check ctx desktop meta id)))
+              (if (not (nil? bad)) bad
+                  (if (and (= (str (field meta :state)) "committed") (not (nil? (field meta :receipt))))
+                      (w/jassoc :aborted #f (w/jassoc :note "upload is already committed; abort does not delete committed artifacts" (field meta :receipt)))
+                      (let ((data (w/upload-data-path ctx id)))
+                        (let ((size-r (w/exec (str "wc -c < " (w/sh-quote data) " 2>/dev/null || echo 0"))))
+                          (let ((released (w/to-number (w/trim (field size-r :stdout)) 0)))
+                            (w/exec (str "rm -f " (w/sh-quote data) " " (w/sh-quote (w/upload-meta-path ctx id))))
+                            (list (list :provider "vfs") (list :status "aborted") (list :upload_id id) (list :released_bytes released)))))))))))))
+
+;;; media MRU projections
+
+(defun w/mru-path () "artifacts/.mru/media.json")
+
+(defun w/mru-load (ctx desktop)
+  (let ((r (w/exec (str "mkdir -p \"$HOME/.cache/mcp-tmp\" && tmp=$(mktemp \"$HOME/.cache/mcp-tmp/mru.XXXXXX\") && trap 'rm -f \"$tmp\"' EXIT; "
+                          (w/sh-quote (w/env ctx :vfs_bin "fungos-vfs")) " --root " (w/sh-quote (field desktop :root))
+                          " get " (w/sh-quote (w/mru-path)) " --output \"$tmp\" >/dev/null 2>&1 && cat \"$tmp\""))))
+    (if (not (field r :ok))
+        (list)
+        (let ((v (w/json-or-nil (w/trim (field r :stdout)))))
+          (if (nil? v) (list) (if (string-contains? (json-encode v) "[") v (list)))))))
+
+(defun w/mru-save (ctx desktop entries)
+  (let ((tmp-cmd (str "mkdir -p \"$HOME/.cache/mcp-tmp\" && tmp=$(mktemp \"$HOME/.cache/mcp-tmp/mruw.XXXXXX\") && trap 'rm -f \"$tmp\"' EXIT; "
+                      "printf '%s' " (w/sh-quote (json-encode entries)) " > \"$tmp\" && "
+                      (w/sh-quote (w/env ctx :vfs_bin "fungos-vfs")) " --root " (w/sh-quote (field desktop :root))
+                      " mkdir artifacts/.mru >/dev/null 2>&1 || true; "
+                      (w/sh-quote (w/env ctx :vfs_bin "fungos-vfs")) " --root " (w/sh-quote (field desktop :root))
+                      " put \"$tmp\" " (w/sh-quote (w/mru-path)) " --media-type application/json >/dev/null 2>&1")))
+    (w/exec tmp-cmd)))
+
+(defun w/mru-touch (ctx desktop entry)
+  (let ((entries (w/mru-load ctx desktop)))
+    (let ((filtered (filter-with 'w/mru-not-cid (str (field entry :cid)) entries)))
+      (w/mru-save ctx desktop (take 50 (cons entry filtered))))))
+
+(defun w/mru-not-cid (row cid)
+  (not (= (str (field row :cid)) cid)))
+
+(defun w/media-recent (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((limit (w/max 1 (w/min (w/to-number (field args :limit) 20) 50))))
+          (let ((all (w/mru-load ctx desktop)))
+          (let ((entries (w/take-safe limit all)))
+            (list
+              (list :provider "vfs")
+              (list :desktop (field desktop :id))
+              (list :mru_path (w/mru-path))
+              (list :limit 50)
+              (list :count (w/count entries))
+              (list :entries entries)
+              (list :note "Recency index only. Reopen with vfs_read {cid}. Pin with media_pin (fungos-vfs pin) to root content across GC."))))))))
+
+(defun w/media-pin (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((cid (w/arg-trim args :cid)))
+          (if (not (w/prefix? cid "blake3:"))
+              (w/invalid "cid must be blake3:<64 hex>" nil)
+              (let ((r (w/vfs-run ctx desktop (str "ls '' --json | jq -r --arg cid " (w/sh-quote cid)
+                                                   " 'map(select(.content_id == $cid)) | .[0].path // empty'"))))
+                (if (not (field r :ok))
+                    (w/unavailable "VFS listing failed" nil)
+                    (let ((path (w/trim (field r :stdout))))
+                      (if (= path "")
+                          (w/not-found "no authorized path in this Desktop references that content id" (list (list :cid cid)))
+                          (let ((pin (w/vfs-run ctx desktop (str "pin " (w/sh-quote path)))))
+                            (if (not (field pin :ok))
+                                (w/unavailable "VFS pin failed" (list (list :detail (w/tail (str (field pin :stderr) (field pin :stdout)) 300))))
+                                (list (list :provider "vfs") (list :desktop (field desktop :id))
+                                      (list :cid cid) (list :bound_path path) (list :pinned #t)))))))))))))
+
+(defun w/media-stage (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((cid0 (w/opt-str args :cid))
+              (b64 (w/opt-str args :content_base64)))
+          (cond
+            ((and (not (nil? cid0)) (not (w/prefix? cid0 "blake3:")))
+             (w/invalid "cid must be blake3:<64 hex>" (list (list :cid (w/head cid0 20)))))
+            ((and (nil? cid0) (nil? b64))
+             (w/invalid "cid or content_base64 is required" nil))
+            (else
+             (let ((staged (if (not (nil? b64))
+                               (let ((path (str "artifacts/.stage/" (if (not (nil? cid0)) (string-join (drop 7 (string-chars cid0)) "") (w/trim (let ((r (w/exec "cat /proc/sys/kernel/random/uuid"))) (if (field r :ok) (field r :stdout) "stage")))))))
+                                 (let ((wr (w/vfs-create-b64 ctx desktop (list (list :path path)) b64
+                                             (w/arg-string args :media_type (w/guess-mime path)))))
+                                   (if (w/err? wr) wr wr)))
+                               nil)))
+               (if (w/err? staged)
+                   staged
+                   (let ((cid (if (not (nil? cid0)) cid0 (if (not (nil? staged)) (str (field staged :content_id)) ""))))
+                     (let ((bound (if (not (nil? staged)) (str (field staged :path))
+                                      (let ((r (w/vfs-run ctx desktop (str "resolve " (w/sh-quote cid) " --json"))))
+                                        (if (field r :ok)
+                                            (let ((entry (w/json-or-nil (w/trim (field r :stdout))))) (if (nil? entry) nil (str (field entry :path))))
+                                            nil)))))
+                       (let ((entry (list
+                                      (list :cid cid)
+                                      (list :media_type (w/arg-string args :media_type (if (nil? staged) nil (str (field staged :media_type)))))
+                                      (list :size (if (nil? staged) nil (field staged :size)))
+                                      (list :desktop (field desktop :id))
+                                      (list :path bound)
+                                      (list :last_event_at (w/now-iso))
+                                      (list :operation "stage")
+                                      (list :producer (w/arg-string args :producer (w/principal ctx)))
+                                      (list :unbound (nil? bound)))))
+                         (w/mru-touch ctx desktop entry)
+                         (list
+                           (list :provider "vfs")
+                           (list :desktop (field desktop :id))
+                           (list :status "staged")
+                           (list :cid cid)
+                           (list :vfs_ref (if (nil? bound) nil (str "vfs://" (field desktop :id) "/" bound)))
+                           (list :path bound)
+                           (list :bound_path bound)
+                           (list :unbound (nil? bound))
+                           (list :staged_path (if (not (nil? staged)) (field staged :path) nil))
+                           (list :receipt (if (not (nil? staged)) (field staged :receipt) nil))
+                           (list :mru_path (w/mru-path))
+                           (list :provenance_path "artifacts/.mru/provenance.json"))))))))))))) 
+
+(defun w/media-view (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((view (w/arg-string args :view "recent"))
+              (limit (w/max 1 (w/min (w/to-number (field args :limit) 20) 100)))
+              (offset (w/max 0 (w/to-number (field args :cursor) 0))))
+          (let ((entries (w/mru-load ctx desktop)))
+            (cond
+              ((or (= view "recent") (= view "unbound"))
+               (let ((rows (if (= view "unbound") (filter-with 'w/mru-is-unbound #t entries) entries)))
+                 (let ((page (w/take-safe limit (w/drop-safe offset rows))))
+                   (list (list :provider "vfs") (list :desktop (field desktop :id)) (list :view view)
+                         (list :store_path (w/mru-path)) (list :total (w/count rows))
+                         (list :cursor offset) (list :next_cursor (if (> (w/count rows) (+ offset limit)) (str (+ offset limit)) nil))
+                         (list :entries page) (list :note "Recency index; pinning is done by media_pin.")))))
+              ((= view "pinned")
+               (let ((r (w/vfs-run ctx desktop "ls '' --json | jq -c 'map(select(.pinned == true or .pin == true) | {cid: .content_id, size: .size, paths: [.path]})'")))
+                 (let ((rows (if (field r :ok) (w/json-or-nil (w/trim (field r :stdout))) (list))))
+                   (list (list :provider "vfs") (list :desktop (field desktop :id)) (list :view view)
+                         (list :store_path (w/mru-path)) (list :total (w/count rows)) (list :entries (w/vec rows))))))
+              (else
+               (list (list :provider "vfs") (list :desktop (field desktop :id)) (list :view view)
+                     (list :store_path (w/mru-path)) (list :total (w/count entries))
+                     (list :entries (w/take-safe limit (w/drop-safe offset entries)))
+                     (list :note "MRU projection; view=all is approximated by retained MRU entries."))))))))) 
+
+(defun w/mru-is-unbound (row _)
+  (or (nil? (field row :path)) (= (str (field row :path)) "")))
+
+;;; ---------------------------------------------------------------------------
+;;; Provider invocation (installed Loam/Spore providers + journals)
+
+(defun w/provider-error (obj)
+  (let ((e (field obj :__provider_error)))
+    (w/err
+      (w/to-number (field e :code) -32004)
+      (w/arg-string e :message "provider failed")
+      (list (list :code (field e :code)) (list :kind (field e :kind)))
+      (w/arg-string e :kind "unavailable") #f)))
+
+(defun w/provider-call (ctx provider-id operation-id payload)
+  (let ((home (w/env ctx :home (field (field ctx :env) :home)))
+        (pid (str provider-id))
+        (opid (str operation-id))
+        (pdir (w/env ctx :providers_dir nil))
+        (geode (w/env ctx :geode_socket nil))
+        (tenant (w/header ctx "tenant"))
+        (principal (w/principal ctx))
+        (subject (w/header ctx "subject"))
+        (payload-json (json-encode payload)))
+    (let ((pdir2 (if (or (nil? pdir) (= pdir "")) (str home "/.config/mycelium/mcp/providers") pdir))
+          (geode2 (if (or (nil? geode) (= geode "")) (str home "/.geode/geode.sock") geode)))
+      (if (= (w/trim tenant) "")
+          (w/denied "tenant is required for provider access" (list (list :principal principal)))
+          (let ((r (w/exec
+                     (str "set -u\n"
+                          "PID=" (w/sh-quote pid) "\n"
+                          "OPID=" (w/sh-quote opid) "\n"
+                          "TENANT=" (w/sh-quote tenant) "\n"
+                          "PRINCIPAL=" (w/sh-quote principal) "\n"
+                          "SUBJECT=" (w/sh-quote subject) "\n"
+                          "PDIR=" (w/sh-quote pdir2) "\n"
+                          "GEODE=" (w/sh-quote geode2) "\n"
+                          "mkdir -p \"$HOME/.cache/mcp-tmp\"\n"
+                          "T=$(mktemp \"$HOME/.cache/mcp-tmp/prov.XXXXXX\")\n"
+                          "trap 'rm -f \"$T\" \"$T.payload\" \"$T.files\" \"$T.inst\" \"$T.err\"' EXIT\n"
+                          "printf '%s' " (w/sh-quote payload-json) " > \"$T.payload\"\n"
+                          ": > \"$T.files\"\n"
+                          "for f in \"$PDIR\"/*.json; do [ -f \"$f\" ] && printf '%s\\n' \"$f\"; done > \"$T.files\" 2>/dev/null || true\n"
+                          "/usr/local/bin/loam status --json > \"$T.inst\" 2>/dev/null || echo '{\"installs\":[]}' > \"$T.inst\"\n"
+                          "jq -r '.installs[]? | select(.root and .package) | \"\\(.root)/\\(.package)/mcp\"' \"$T.inst\" 2>/dev/null | while IFS= read -r d; do [ -d \"$d\" ] && find \"$d\" -maxdepth 1 -type f -name '*.json' -print 2>/dev/null; done >> \"$T.files\" || true\n"
+                          "emit_error() { jq -nc --argjson code \"$1\" --arg msg \"$2\" --arg kind \"$3\" '{__provider_error:{code:$code,message:$msg,kind:$kind}}'; exit 0; }\n"
+                          "DESC=\"\"\n"
+                          "while IFS= read -r f; do [ -f \"$f\" ] || continue; if [ \"$(jq -r '.id // empty' \"$f\" 2>/dev/null)\" = \"$PID\" ]; then DESC=\"$f\"; break; fi; done < \"$T.files\"\n"
+                          "[ -n \"$DESC\" ] || emit_error -32005 \"provider not found\" not_found\n"
+                          "SPORE=$(jq -r '.spore.id // empty' \"$DESC\")\n"
+                          "if [ -n \"$SPORE\" ]; then\n"
+                          "  INST=$(jq -c --arg id \"$SPORE\" '(.installs // []) | map(select(.id==$id or .package==$id)) | .[0] // empty' \"$T.inst\")\n"
+                          "  [ -n \"$INST\" ] || emit_error -32004 \"provider spore is not installed\" unavailable\n"
+                          "  IROOT=$(printf '%s' \"$INST\" | jq -r '\"\\(.root)/\\(.package)\"')\n"
+                          "  IDIG=$(printf '%s' \"$INST\" | jq -r '.package_digest // empty')\n"
+                          "  IDEV=$(printf '%s' \"$INST\" | jq -r '.dev // false')\n"
+                          "  RDIG=$(jq -r '.spore.digest // empty' \"$DESC\")\n"
+                          "  ADEV=$(jq -r '.spore.allow_unsigned_dev // false' \"$DESC\")\n"
+                          "  if [ -n \"$RDIG\" ] && [ \"$RDIG\" != \"$IDIG\" ]; then emit_error -32004 \"provider spore digest does not match install\" unavailable; fi\n"
+                          "  if [ \"$IDEV\" = true ] && [ \"$ADEV\" != true ]; then emit_error -32004 \"unsigned dev spore is not authorized\" unavailable; fi\n"
+                          "  CMD=$(jq -r '.command // .spore.command // empty' \"$DESC\")\n"
+                          "  case \"$CMD\" in /*) ;; *) CMD=\"$IROOT/$CMD\" ;; esac\n"
+                          "else\n"
+                          "  CMD=$(jq -r '.command // .spore.command // empty' \"$DESC\")\n"
+                          "  case \"$CMD\" in /*) ;; *) PKGD=$(dirname \"$(dirname \"$DESC\")\"); CMD=\"$PKGD/$CMD\" ;; esac\n"
+                          "fi\n"
+                          "[ -n \"$CMD\" ] && [ -x \"$CMD\" ] || emit_error -32004 \"provider command is unavailable\" unavailable\n"
+                          "PTEN=$(jq -r '.tenant // empty' \"$DESC\")\n"
+                          "if [ -n \"$PTEN\" ] && [ \"$PTEN\" != \"$TENANT\" ]; then emit_error -32003 \"provider is outside the tenant grant\" authorization; fi\n"
+                          "OPJSON=$(jq -c --arg op \"$OPID\" '(.operations // []) | map(select(.id==$op)) | .[0] // empty' \"$DESC\")\n"
+                          "[ -n \"$OPJSON\" ] || emit_error -32005 \"provider operation not found\" not_found\n"
+                          "METHOD=$(printf '%s' \"$OPJSON\" | jq -r '.method // empty')\n"
+                          "EFFECT=$(printf '%s' \"$OPJSON\" | jq -r '.effect // \"read\"')\n"
+                          "eval \"$(jq -r '.environment // {} | to_entries[] | \"export \\(.key)=\\(.value|@sh)\"' \"$DESC\")\"\n"
+                          "export PATH=/usr/local/bin:/usr/bin:/bin HOME=\"$HOME\" MYCELIUM_MCP_TENANT=\"$TENANT\" MYCELIUM_MCP_PRINCIPAL=\"$PRINCIPAL\" MYCELIUM_MCP_SUBJECT=\"$SUBJECT\"\n"
+                          "CRED=$(jq -c '.credential // {}' \"$DESC\")\n"
+                          "if [ \"$EFFECT\" = write ]; then TEMPLATE=$(printf '%s' \"$CRED\" | jq -r '.write_ref // empty'); ENVNAME=$(printf '%s' \"$CRED\" | jq -r '.write_env // empty'); PURPOSE=$(printf '%s' \"$CRED\" | jq -r '.write_purpose // \"mcp.provider.write\"'); else TEMPLATE=$(printf '%s' \"$CRED\" | jq -r '.read_ref // empty'); ENVNAME=$(printf '%s' \"$CRED\" | jq -r '.read_env // empty'); PURPOSE=$(printf '%s' \"$CRED\" | jq -r '.read_purpose // \"mcp.provider.read\"'); fi\n"
+                          "if [ -n \"$TEMPLATE\" ]; then\n"
+                          "  if [ -z \"$TENANT\" ] || [ -z \"$SUBJECT\" ]; then emit_error -32003 \"tenant and subject are required for a provider credential\" authorization; fi\n"
+                          "  PK=$(printf '%s\\0%s' \"$TENANT\" \"$SUBJECT\" | sha256sum | cut -c1-32)\n"
+                          "  SUBJ_SAFE=$(printf '%s' \"$SUBJECT\" | sed 's/[^A-Za-z0-9._~-]/_/g')\n"
+                          "  PRIN_SAFE=$(printf '%s' \"$PRINCIPAL\" | sed 's/[^A-Za-z0-9._~-]/_/g')\n"
+                          "  REF=$(printf '%s' \"$TEMPLATE\" | sed -e \"s|{tenant}|$TENANT|g\" -e \"s|{subject}|$SUBJ_SAFE|g\" -e \"s|{principal}|$PRIN_SAFE|g\" -e \"s|{principal_key}|$PK|g\")\n"
+                          "  LREQ=$(jq -nc --arg reference \"$REF\" --arg purpose \"$PURPOSE\" '{op:\"lease\",reference:$reference,purpose:$purpose,ttl_ms:60000}')\n"
+                          "  LRESP=$(printf '%s\\n' \"$LREQ\" | socat - UNIX-CONNECT:\"$GEODE\" 2>\"$T.err\")\n"
+                          "  LOK=$(printf '%s' \"$LRESP\" | jq -r '.ok // false' 2>/dev/null || echo false)\n"
+                          "  [ \"$LOK\" = true ] || emit_error -32004 \"Geode denied the provider credential lease\" unavailable\n"
+                          "  SECRET=$(printf '%s' \"$LRESP\" | jq -r '.secret_b64 // empty' | base64 -d)\n"
+                          "  if [ -n \"$ENVNAME\" ]; then export \"$ENVNAME=$SECRET\"; fi\n"
+                          "else\n"
+                          "  REQ=$(printf '%s' \"$CRED\" | jq -r '.required // true')\n"
+                          "  [ \"$REQ\" = false ] || emit_error -32004 \"provider requires a credential reference\" unavailable\n"
+                          "fi\n"
+                          "RQ=$(jq -nc --arg method \"$METHOD\" --slurpfile payload \"$T.payload\" '{method:$method,payload:($payload[0] // {})}')\n"
+                          "OUT=$(printf '%s\\n' \"$RQ\" | \"$CMD\" 2>\"$T.err\")\n"
+                          "RC=$?\n"
+                          "if [ $RC -ne 0 ]; then DETAIL=$(tail -c 800 \"$T.err\" | tr '\\n' ' '); emit_error -32004 \"provider exited $RC: $DETAIL\" unavailable; fi\n"
+                          "LAST=$(printf '%s\\n' \"$OUT\" | grep -v '^$' | tail -n 1)\n"
+                          "OK=$(printf '%s' \"$LAST\" | jq -r '.ok // false' 2>/dev/null || echo false)\n"
+                          "if [ \"$OK\" != true ]; then MSG=$(printf '%s' \"$LAST\" | jq -r '.error // .payload.message // .payload.error // \"provider refused the operation\"' 2>/dev/null || echo 'provider refused the operation'); emit_error -32004 \"$MSG\" unavailable; fi\n"
+                          "PAYLOAD_OUT=$(printf '%s' \"$LAST\" | jq -c '.payload // {}' 2>/dev/null || echo '{}')\n"
+                          "jq -nc --arg provider \"$PID\" --arg op \"$OPID\" --arg tenant \"$TENANT\" --arg effect \"$EFFECT\" --argjson payload \"$PAYLOAD_OUT\" '{provider:$provider,operation:$op,tenant:$tenant,effect:$effect,payload:$payload}'"))))
+        (if (not (field r :ok))
+            (w/unavailable "provider invocation failed"
+              (list (list :provider pid) (list :operation opid)
+                    (list :detail (w/tail (str (field r :stderr) (field r :stdout)) 500))))
+            (let ((v (w/json-or-nil (w/trim (field r :stdout)))))
+              (if (nil? v)
+                  (w/unavailable "provider returned invalid JSON" (list (list :provider pid) (list :operation opid)))
+                  (if (not (nil? (field v :__provider_error)))
+                      (w/provider-error v)
+                      v)))))))))
+
+(defun w/providers-query (ctx provider-id)
+  (let ((home (w/env ctx :home nil))
+        (pdir (w/env ctx :providers_dir nil))
+        (tenant (w/header ctx "tenant"))
+        (pid (if (nil? provider-id) "" (str provider-id))))
+    (let ((pdir2 (if (or (nil? pdir) (= pdir "")) (str home "/.config/mycelium/mcp/providers") pdir)))
+      (let ((r (w/exec
+                 (str "set -u\n"
+                      "TENANT=" (w/sh-quote tenant) "\n"
+                      "PDIR=" (w/sh-quote pdir2) "\n"
+                      "mkdir -p \"$HOME/.cache/mcp-tmp\"\n"
+                      "T=$(mktemp \"$HOME/.cache/mcp-tmp/provlist.XXXXXX\")\n"
+                      "trap 'rm -f \"$T\" \"$T.files\" \"$T.inst\"' EXIT\n"
+                      "D=\"$T.desc\"; : > \"$D\"; : > \"$T.files\"\n"
+                      "for f in \"$PDIR\"/*.json; do [ -f \"$f\" ] && printf '%s\\n' \"$f\"; done > \"$T.files\" 2>/dev/null || true\n"
+                      "/usr/local/bin/loam status --json > \"$T.inst\" 2>/dev/null || echo '{\"installs\":[]}' > \"$T.inst\"\n"
+                      "jq -r '.installs[]? | select(.root and .package) | \"\\(.root)/\\(.package)/mcp\"' \"$T.inst\" 2>/dev/null | while IFS= read -r d; do [ -d \"$d\" ] && find \"$d\" -maxdepth 1 -type f -name '*.json' -print 2>/dev/null; done >> \"$T.files\" || true\n"
+                      "while IFS= read -r f; do [ -f \"$f\" ] || continue; jq -c 'select(.schema == \"mycelium.mcp.provider.v1\")' \"$f\" 2>/dev/null >> \"$D\" || true; done < \"$T.files\"\n"
+                      "jq -s --arg tenant \"$TENANT\" --slurpfile ins \"$T.inst\" '\n"
+                      "  def inst($id): (($ins[0].installs // []) | map(select(.id==$id or .package==$id)) | .[0] // null);\n"
+                      "  def view: . as $p | (if (($p.spore.id // \"\") != \"\") then inst($p.spore.id) else null end) as $i |\n"
+                      "    (if $i != null then ((($p.spore.digest // null) == null) or ($p.spore.digest == $i.package_digest)) and (($i.dev != true) or ($p.spore.allow_unsigned_dev == true)) else ((($p.command // \"\") != \"\") or (($p.spore.command // \"\") != \"\")) end) as $avail |\n"
+                      "    {id: $p.id, tenant: ($p.tenant // null), version: ($p.version // null), summary: ($p.summary // null), spore: ($p.spore.id // null), available: $avail, reason: (if $avail then null else \"unavailable\" end),\n"
+                      "     operations: (($p.operations // []) | map({id: .id, description: (.description // \"\"), effect: .effect, scope: (.scope // null), input_schema: (.input_schema // {type:\"object\"})}))};\n"
+                      "  map(select(.schema == \"mycelium.mcp.provider.v1\")) | sort_by(.id) | group_by(.id) | map(.[0] | view)\n"
+                      "  | map(select($tenant != \"\" and ((.tenant // \"\") == \"\" or .tenant == $tenant)))' \"$D\""))))
+        (if (not (field r :ok))
+            (w/unavailable "provider registry unavailable"
+              (list (list :detail (w/tail (str (field r :stderr) (field r :stdout)) 500))))
+            (let ((v (w/json-or-nil (w/trim (field r :stdout)))))
+              (if (nil? v) (list) (w/vec v))))))))
+
+(defun w/providers-list (ctx args)
+  (let ((providers (w/providers-query ctx nil)))
+    (if (w/err? providers)
+        providers
+        (list
+          (list :provider "mycelium")
+          (list :tenant (let ((t (w/header ctx "tenant"))) (if (= t "") nil t)))
+          (list :providers providers)
+          (list :total (w/count providers))))))
+
+(defun w/provider-find (providers id)
+  (if (nil? providers)
+      nil
+      (if (= (str (field (first providers) :id)) id)
+          (first providers)
+          (w/provider-find (rest providers) id))))
+
+(defun w/providers-inspect (ctx args)
+  (let ((id (w/arg-trim args :provider_id)))
+    (if (= id "")
+        (w/invalid "provider_id is required" nil)
+        (let ((providers (w/providers-query ctx id)))
+          (if (w/err? providers)
+              providers
+              (let ((p (w/provider-find providers id)))
+                (if (nil? p)
+                    (w/not-found "provider not found" (list (list :provider_id id)))
+                    (w/jassoc :provider "mycelium"
+                      (w/jassoc :authorized_operations "*" p)))))))))
+
+(defun w/providers-invoke (ctx args)
+  (let ((id (w/arg-trim args :provider_id))
+        (op (w/arg-trim args :operation))
+        (payload (if (nil? (field args :arguments)) (list) (field args :arguments))))
+    (cond
+      ((= id "") (w/invalid "provider_id is required" nil))
+      ((= op "") (w/invalid "operation is required" nil))
+      (else
+       (let ((res (w/provider-call ctx id op payload)))
+         (if (w/err? res)
+             res
+             (let ((tenant (let ((t (w/header ctx "tenant"))) (if (= t "") nil t))))
+               (w/jassoc :audit (list (list :principal (w/principal ctx))
+                                      (list :tenant tenant)
+                                      (list :operation op))
+                 res))))))))
+
+(defun w/journals-op (tool)
+  (cond
+    ((= tool "journals_list") "list")
+    ((= tool "journals_read") "read")
+    ((= tool "journals_open") "open")
+    ((= tool "journals_create") "create")
+    ((= tool "journals_edit") "edit")
+    ((= tool "journals_callables") "callables")
+    ((= tool "journals_schema") "schema")
+    ((= tool "journals_run") "invoke")
+    ((= tool "journals_result") "run_status")
+    ((= tool "journals_cancel") "cancel")
+    (else "")))
+
+(defun w/journals-call (ctx tool args)
+  (let ((op (w/journals-op tool)))
+    (if (= op "")
+        (w/err -32601 (str "unknown journals tool: " tool) nil "not_found" #f)
+        (let ((res (w/provider-call ctx "journals" op args)))
+          (if (w/err? res)
+              res
+              (let ((tenant (let ((t (w/header ctx "tenant"))) (if (= t "") nil t))))
+                (w/jassoc :tool tool
+                  (w/jassoc :provider_operation op
+                    (w/jassoc :audit (list (list :principal (w/principal ctx))
+                                           (list :tenant tenant)
+                                           (list :operation op))
+                      res)))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Sheets cell editing (Docs HTTP surface)
+
+(defun w/sheets-edit-cells (ctx args)
+  (let ((desktop (w/docs-write-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((gate (w/docs-require-write ctx)))
+          (if (not (nil? gate)) gate
+              (let ((id (w/arg-trim args :doc_id))
+                    (sheet-ref (w/arg-string args :sheet_ref ""))
+                    (ops (field args :operations)))
+                (cond
+                  ((or (= id "") (string-contains? id "/") (string-contains? id "?") (string-contains? id "#"))
+                   (w/invalid "doc_id is required" nil))
+                  ((not (w/prefix? sheet-ref "sheets/"))
+                   (w/invalid "sheet_ref must be a sheets/ VFS path" nil))
+                  ((or (nil? ops) (= (w/count ops) 0) (> (w/count ops) 100))
+                   (w/invalid "1-100 cell/range operations are required" nil))
+                  (else
+                   (let ((r (w/docs-get ctx (str "/api/docs/" (w/url-encode id)))))
+                     (if (not (field r :ok))
+                         (field r :error)
+                         (let ((status (field r :status)) (doc (field r :body)))
+                           (if (not (and (>= status 200) (< status 300)))
+                               (w/docs-error-body status doc)
+                               (let ((sheets (field doc :sheets)))
+                                 (let ((current (if (nil? sheets) nil (w/lookup sheets sheet-ref))))
+                                   (if (nil? current)
+                                       (w/not-found "sheet not found in document" (list (list :doc_id id) (list :sheet_ref sheet-ref)))
+                                       (let ((base (w/opt-str args :base_content_id)))
+                                         (if (and (not (nil? base)) (not (= base (str (field current :content_id)))))
+                                             (w/err -32010 "sheet changed; reload before editing"
+                                               (list (list :expected base) (list :actual (field current :content_id))) "conflict" #f)
+                                             (let ((prog "def col2num: ascii_upcase | explode | map(. - 64) | reduce .[] as $x (0; . * 26 + $x);\n def num2col: if . <= 0 then \"\" else (((.-1)%26) + 65 | [.] | implode) as $c | (((.-1)/26)|floor|num2col) + $c end;\n def parse_cell: capture(\"^(?<col>[A-Z]+)(?<row>[1-9][0-9]*)$\") // error(\"invalid cell address\") | {col: (.col|col2num), row: (.row|tonumber)};\n def parse_range: ascii_upcase | capture(\"^(?<s>[A-Z]+[1-9][0-9]*)(?::(?<e>[A-Z]+[1-9][0-9]*))?$\") // error(\"range must be A1 or A1:B2\") | (.s|parse_cell) as $a | ((.e // .s)|parse_cell) as $b | if $b.row < $a.row or $b.col < $a.col then error(\"range end precedes start\") else [range($a.row; $b.row+1) as $r | range($a.col; $b.col+1) as $c | ((($c|num2col) + ($r|tostring)))] end;\n def addrval: if type == \"string\" or type == \"number\" or type == \"boolean\" then tostring elif type == \"null\" then \"\" else error(\"cell value must be a string, number or boolean\") end;\n reduce $ops[0][] as $op ({cells: ($sheet[0].cells // {})};\n   ($op.range | parse_range) as $addrs |\n   if (($op | has(\"cells\")) and (($op.cells|type) == \"object\")) then\n     reduce ($op.cells | to_entries[]) as $kv (.; ($kv.key|ascii_upcase) as $k | if ($addrs | index($k)) == null then . else .cells[$k] = ($kv.value|addrval) end)\n   else\n     ($op.value // \"\" | addrval) as $v | reduce $addrs[] as $a (.; .cells[$a] = $v)\n   end\n ) | {cells}")
+                                                   (let ((r2 (w/exec (str "mkdir -p \"$HOME/.cache/mcp-tmp\" && f1=$(mktemp \"$HOME/.cache/mcp-tmp/sh1.XXXXXX\") && f2=$(mktemp \"$HOME/.cache/mcp-tmp/sh2.XXXXXX\") && trap 'rm -f \"$f1\" \"$f2\"' EXIT; "
+                                                                             "printf '%s' " (w/sh-quote (json-encode (list current))) " > \"$f1\"; "
+                                                                             "printf '%s' " (w/sh-quote (json-encode (list ops))) " > \"$f2\"; "
+                                                                             "jq -n --slurpfile sheet \"$f1\" --slurpfile ops \"$f2\" " (w/sh-quote prog) " 2>&1"))))
+                                                     (if (not (field r2 :ok))
+                                                         (w/invalid (w/tail (w/trim (field r2 :stdout)) 500) nil)
+                                                         (let ((calc (w/json-or-nil (w/trim (field r2 :stdout)))))
+                                                           (if (nil? calc)
+                                                               (w/unavailable "sheet calculation returned invalid JSON" nil)
+                                                               (let ((cells (field calc :cells)))
+                                                                 (if (> (w/count cells) 10000)
+                                                                     (w/unavailable "cell limit exceeded" nil)
+                                                                     (let ((body (list
+                                                                                    (list :sheet_ref sheet-ref)
+                                                                                    (list :base_content_id (field current :content_id))
+                                                                                    (list :cells cells))))
+                                                                       (let ((saved (w/docs-check-response
+                                                                                      (w/docs-call ctx "POST" (str "/api/docs/" (w/url-encode id) "/sheet") body))))
+                                                                         (if (w/err? saved)
+                                                                             saved
+                                                                             (list
+                                                                               (list :provider "sheets")
+                                                                               (list :status "updated")
+                                                                               (list :desktop (w/docs-desktop ctx))
+                                                                               (list :doc_id id)
+                                                                               (list :sheet saved)
+                                                                               (list :operations (w/count ops)))))))))))))))))))))))))))))))
+;;; ---------------------------------------------------------------------------
+;;; ACP agents family (fleet + native Theseus origins over their existing /acp HTTP)
+
+(defun w/get (obj key)
+  (if (nil? obj) nil (w/lookup obj key)))
+
+(defun w/valid-url-trim (value)
+  (let ((s (str value)))
+    (if (w/suffix? s "/")
+        (string-join (take (- (length (string-chars s)) 1) (string-chars s)) "")
+        s)))
+
+(defun w/http-json (method url body timeout)
+  (let ((r (w/exec (str "mkdir -p \"$HOME/.cache/mcp-tmp\"; tmp=$(mktemp \"$HOME/.cache/mcp-tmp/http.XXXXXX\"); tmp2=$(mktemp \"$HOME/.cache/mcp-tmp/http.XXXXXX\"); trap 'rm -f \"$tmp\" \"$tmp2\"' EXIT; "
+                        "code=$(curl -sS --connect-timeout 2 --max-time " (str timeout)
+                        " -X " (w/sh-quote method) " -o \"$tmp\" -w '%{http_code}' "
+                        "-H 'content-type: application/json' -H 'accept: application/json' "
+                        (if (nil? body) "" (str "-d " (w/sh-quote (json-encode body)) " "))
+                        (w/sh-quote url) " 2>\"$tmp2\") || { cat \"$tmp2\" >&2; exit 7; }; "
+                        "printf '%s\\n' \"$code\"; cat \"$tmp\""))))
+    (if (not (field r :ok))
+        (list (list :ok #f) (list :detail (w/tail (w/trim (str (field r :stderr) (field r :stdout))) 400)))
+        (let ((lines (string-split (field r :stdout) "\n")))
+          (let ((status (w/to-number (w/trim (first lines)) 0))
+                (rest-text (w/join "\n" (rest lines))))
+            (let ((body (if (= (w/trim rest-text) "")
+                            nil
+                            (let ((p (try-eval (list 'json-decode rest-text))))
+                              (if (ok? p) (value p) nil)))))
+              (list (list :ok #t) (list :status status) (list :body body))))))))
+
+(defun w/origins (ctx)
+  (let ((raw (w/env ctx :acp_origins "")))
+    (if (and (not (nil? raw)) (not (= raw "")))
+        (let ((parsed (w/json-or-nil raw)))
+          (if (and (not (nil? parsed)) (> (w/count parsed) 0))
+              (map-with 'w/origin-normalize ctx parsed)
+              (w/origins-fallback ctx)))
+        (w/origins-fallback ctx))))
+
+(defun w/origins-fallback (ctx)
+  (let ((origin (w/valid-url-trim (w/env ctx :acp_origin "http://127.0.0.1:47821"))))
+    (list (list (list :name "fleet") (list :origin origin) (list :prefixes (list "pi:"))
+                (list :provider "fleet")))))
+
+(defun w/origin-normalize (o ctx)
+  (let ((name (str (if (nil? (w/get o "name")) "" (w/get o "name"))))
+        (origin (w/valid-url-trim (if (nil? (w/get o "origin")) "" (w/get o "origin"))))
+        (provider (w/get o "provider")))
+    (list
+      (list :name name)
+      (list :origin origin)
+      (list :prefixes (w/vec (w/get o "prefixes")))
+      (list :project (w/get o "project"))
+      (list :owner (w/get o "owner"))
+      (list :device (w/get o "device"))
+      (list :desktop (w/get o "desktop"))
+      (list :provider (if (nil? provider) (if (= name "fleet") "fleet" "theseus") (str provider))))))
+
+(defun w/origin-prefix? (prefix id)
+  (w/prefix? (str id) (str prefix)))
+
+(defun w/origin-for-id (ctx id)
+  (let ((origins (w/origins ctx)))
+    (let ((matches (filter-with 'w/origin-matches-id id origins)))
+      (cond
+        ((= (w/count matches) 1) (first matches))
+        ((> (w/count matches) 1)
+         (let ((fleet (filter-with 'w/origin-is-fleet #t matches)))
+           (if (and (w/prefix? (str id) "pi:") (= (w/count fleet) 1))
+               (first fleet)
+               (first matches))))
+        (else
+         (let ((fleet (filter-with 'w/origin-is-fleet #t origins)))
+           (if (> (w/count fleet) 0) (first fleet) (first origins))))))))
+
+(defun w/origin-matches-id (o id)
+  (let ((prefixes (w/vec (w/get o "prefixes"))))
+    (> (w/count (filter-with 'w/origin-prefix? id prefixes)) 0)))
+
+(defun w/origin-is-fleet (o _)
+  (let ((p (str (w/get o "provider"))))
+    (or (= p "fleet") (= (str (w/get o "name")) "fleet"))))
+
+(defun w/acp-call (ctx origin method params timeout)
+  (let ((url (str (w/valid-url-trim (w/get origin "origin")) "/acp")))
+    (let ((r (w/http-json "POST" url
+                (list (list :jsonrpc "2.0") (list :id "mcp-soil") (list :method method) (list :params params))
+                timeout)))
+      (if (not (field r :ok))
+          (w/err -32001 (str (w/get origin "name") " ACP origin is unavailable")
+            (list (list :kind "dependency_unavailable") (list :retryable #t)
+                  (list :origin (w/get origin "name")) (list :detail (w/get r "detail")))
+            "dependency_unavailable" #t)
+          (let ((status (w/to-number (w/get r "status") 0)))
+            (let ((body (w/get r "body")))
+              (if (not (and (>= status 200) (< status 300)))
+                  (w/err -32001 (str (w/get origin "name") " ACP origin returned HTTP " status)
+                    (list (list :kind "dependency_unavailable") (list :retryable #t) (list :body body))
+                    "dependency_unavailable" #t)
+                  (if (and (not (nil? body)) (not (nil? (w/get body "error"))))
+                      (let ((e (w/get body "error")))
+                        (w/err -32001 (w/arg-string e :message "ACP request failed")
+                          (w/get e "data") "unavailable" #f))
+                      (let ((res (w/get body "result")))
+                        (if (nil? res) (list) res))))))))))
+
+(defun w/fleet-meta (ctx)
+  (let ((origin (w/valid-url-trim (w/env ctx :acp_origin "http://127.0.0.1:47821"))))
+    (let ((r (w/http-json "GET" (str origin "/v1/agents") nil 3)))
+      (if (not (field r :ok))
+          (list (list :agents (list)) (list :devices (list)))
+          (let ((body (w/get r "body")))
+            (list (list :agents (if (nil? body) (list) (w/vec (w/get body "agents"))))
+                  (list :devices (if (nil? body) (list) (w/vec (w/get body "devices"))))))))))
+
+(defun w/find-by-id (items id)
+  (if (or (nil? items) (= (w/count items) 0))
+      nil
+      (let ((it (first items)))
+        (let ((iid (let ((v (w/get it "id"))) (if (or (nil? v) (= v #f)) (w/get it "sessionId") v))))
+          (if (= (str iid) (str id))
+              it
+              (w/find-by-id (rest items) id))))))
+
+(defun w/session-array (result)
+  (let ((s (w/get result "sessions")))
+    (cond
+      ((nil? s) (list))
+      ((w/prefix? (json-encode s) "[") (w/vec s))
+      (else (list s)))))
+
+(defun w/agent-raw-row (session origin)
+  (w/jassoc :origin origin session))
+
+(defun w/agent-decorate (row meta)
+  (let ((id0 (let ((v (w/get row "sessionId"))) (if (nil? v) (w/get row "id") v))))
+    (let ((id (str id0)))
+      (let ((origin (w/get row "origin")))
+        (let ((extra nil))
+          (let ((provider (if (and (not (nil? origin)) (= (str (w/get origin "name")) "fleet"))
+                              "pi"
+                              (if (nil? origin) "unknown" (str (w/get origin "name"))))))
+            (list
+              (list :id id)
+              (list :provider provider)
+              (list :title (str (let ((v (w/get row "title"))) (if (or (nil? v) (= v #f) (= v "")) id v))))
+              (list :workspace (let ((v (w/get row "cwd"))) (if (nil? v) (let ((w (w/get row "workspace"))) (if (nil? w) (let ((o (w/get origin "project"))) (if (nil? o) (w/get extra "workspace") o)) w)) v)))
+              (list :model (let ((v (w/get row "model"))) (if (nil? v) (w/get extra "model") v)))
+              (list :parent (let ((v (w/get row "parent"))) (if (nil? v) (w/get extra "parent") v)))
+              (list :owner (let ((v (w/get row "owner"))) (if (nil? v) (let ((e (w/get extra "owner"))) (if (nil? e) (w/get origin "owner") e)) v)))
+              (list :device (let ((v (w/get row "device"))) (if (nil? v) (let ((e (w/get extra "device"))) (if (nil? e) (w/get origin "device") e)) v)))
+              (list :desktop (let ((v (w/get row "desktop"))) (if (nil? v) (let ((e (w/get extra "desktop"))) (if (nil? e) (w/get origin "desktop") e)) v)))
+              (list :remote (let ((v (w/get extra "remote"))) (if (nil? v) #f (= v #t))))
+              (list :phase (let ((v (w/get row "phase"))) (if (nil? v) (w/get row "state") v)))
+              (list :kind (let ((v (w/get row "kind"))) (if (nil? v) (w/get extra "kind") v)))
+              (list :ready (w/get row "ready"))
+              (list :paused (w/get row "paused"))
+              (list :blocked_reason (w/get row "blocked_reason"))
+              (list :control_endpoint (w/get row "control_endpoint"))
+              (list :model_policy (w/get row "model_policy"))
+              (list :worker_model (w/get row "worker_model"))
+              (list :worker_provider (w/get row "worker_provider"))
+              (list :worker_model_source (w/get row "worker_model_source"))
+              (list :worker_model_proven (w/get row "worker_model_proven"))
+              (list :last_progress_at (let ((v (w/get row "updated"))) (if (nil? v) (w/get row "revision") v)))
+              (list :revision (let ((v (w/get row "revision"))) (if (nil? v) (w/get row "updated") v)))))))))) 
+
+(defun w/agent-collect (ctx origins meta rows states first?)
+  (if (or (nil? origins) (= (w/count origins) 0))
+      (list (list :ok #t) (list :rows rows) (list :states states) (list :meta meta))
+      (let ((o (first origins)))
+        (let ((res (w/acp-call ctx o "session/list" (list) 4000)))
+          (if (w/err? res)
+              (if first?
+                  res
+                  (w/agent-collect ctx (rest origins) meta rows
+                    (append states (list (list (list :name (w/get o "name")) (list :available #f) (list :error (w/get (w/get res "__mcp_error") "message")) (list :sessions nil)))) #f))
+              (let ((sessions (w/session-array res)))
+                (let ((new-rows (map-with 'w/agent-raw-row o sessions)))
+                  (w/agent-collect ctx (rest origins) meta
+                    (append rows new-rows)
+                    (append states (list (list (list :name (w/get o "name")) (list :available #t) (list :sessions (w/count sessions))))) #f))))))))
+
+(defun w/agent-all (ctx)
+  (let ((meta (w/fleet-meta ctx)))
+    (let ((origins (w/origins ctx)))
+      (let ((collected (w/agent-collect ctx origins meta (list) (list) #t)))
+        (if (w/err? collected)
+            collected
+            (let ((rows (w/vec (field collected :rows))))
+              (list
+                (list :ok #t)
+                (list :rows (map-with 'w/agent-decorate meta rows))
+                (list :states (field collected :states))
+                (list :meta meta))))))))
+
+(defun w/agent-visible? (row ctx)
+  (let ((desktop (w/get row "desktop"))
+        (owner (w/get row "owner")))
+    (and
+      (or (nil? desktop) (= desktop "") (= desktop #f) (w/desktop-allowed? ctx (str desktop)))
+      (let ((entry (w/policy-entry ctx)))
+        (let ((expected (if (nil? entry) nil (w/get entry "owner"))))
+          (or (nil? expected) (= expected "") (nil? owner) (= owner "") (= (str owner) (str expected))))))))
+
+(defun w/agent-visible (ctx)
+  (let ((all (w/agent-all ctx)))
+    (if (w/err? all)
+        all
+        (let ((rows (filter-with 'w/agent-visible-ctx ctx (field all :rows))))
+          (list (list :ok #t) (list :rows rows) (list :states (field all :states)) (list :meta (field all :meta)))))))
+
+(defun w/agent-visible-ctx (row ctx)
+  (w/agent-visible? row ctx))
+
+(defun w/agents-list (ctx args)
+  (let ((all (w/agent-visible ctx)))
+    (if (w/err? all)
+        all
+        (let ((rows (field all :rows))
+              (limit (w/max 1 (w/min (w/to-number (field args :limit) 50) 100)))
+              (offset (w/max 0 (w/to-number (field args :offset) 0))))
+          (let ((page (w/take-safe limit (w/drop-safe offset rows))))
+            (list
+              (list :provider "acp")
+              (list :supported_operations (list "list" "get" "send" "transcript" "interrupt" "create"))
+              (list :devices (w/vec (w/get (field all :meta) "devices")))
+              (list :origins (w/vec (field all :states)))
+              (list :agents (w/vec page))
+              (list :total (w/count rows))
+              (list :next_offset (if (< (+ offset limit) (w/count rows)) (+ offset limit) nil))))))))
+
+(defun w/agent-transcript (ctx agent-id limit before timeout)
+  (let ((origin (w/origin-for-id ctx agent-id)))
+    (let ((params (list (list :sessionId (str agent-id)) (list :limit limit))))
+      (if (not (nil? before)) (w/jassoc :before before params) params)
+      (let ((res (w/acp-call ctx origin "session/transcript"
+                    (if (not (nil? before))
+                        (list (list :sessionId (str agent-id)) (list :limit limit) (list :before before))
+                        (list (list :sessionId (str agent-id)) (list :limit limit)))
+                    timeout)))
+        (if (w/err? res)
+            res
+            (let ((turns (w/vec (w/get res "turns"))))
+              (list (list :agent_id (str agent-id))
+                    (list :turns turns)
+                    (list :before (if (> (w/count turns) 0) (w/get (first turns) "atMs") nil))
+                    (list :has_more (not (nil? (w/get res "before")))))))))))
+
+(defun w/agents-transcript (ctx args)
+  (let ((id (w/arg-trim args :agent_id)))
+    (if (= id "") (w/invalid "agent_id is required" nil)
+        (let ((limit (w/max 1 (w/min (w/to-number (field args :limit) 50) 200))))
+          (let ((before (field args :before)))
+            (w/agent-transcript ctx id limit (if (or (nil? before) (= before #f)) nil before) 60000))))))
+
+(defun w/agents-get (ctx args)
+  (let ((id (w/arg-trim args :agent_id)))
+    (if (= id "") (w/invalid "agent_id is required" nil)
+        (let ((all (w/agent-visible ctx)))
+          (if (w/err? all) all
+              (let ((agent (w/find-by-id (field all :rows) id)))
+                (if (nil? agent)
+                    (w/not-found "agent not found" (list (list :agent_id id)))
+                    (let ((page (w/agent-transcript ctx id 1 nil 30000)))
+                      (if (w/err? page)
+                          (w/jassoc :transcript_available #f
+                            (w/jassoc :transcript_detail (w/get (w/get page "__mcp_error") "message")
+                              (w/jassoc :supported_operations (list "list" "get" "send" "interrupt") agent)))
+                          (let ((turns (field page :turns)))
+                            (w/jassoc :last_turn (if (> (w/count turns) 0) (last-of turns) nil)
+                              (w/jassoc :transcript_available #t
+                                (w/jassoc :supported_operations (list "list" "get" "send" "transcript" "interrupt") agent)))))))))))))
+
+(defun w/agent-status (ctx agent-id)
+  (let ((origin (w/origin-for-id ctx agent-id)))
+    (let ((res (w/acp-call ctx origin "session/status" (list (list :sessionId (str agent-id))) 30000)))
+      (if (w/err? res)
+          res
+          (let ((page (w/agent-transcript ctx agent-id 5 nil 15000)))
+            (let ((turns (if (w/err? page) (list) (field page :turns))))
+              (let ((last-turn (if (> (w/count turns) 0) (last-of turns) nil)))
+                (let ((phase0 (let ((v (w/get res "phase"))) (if (nil? v) (w/get res "state") v))))
+                  (let ((agent-id2 (let ((v (w/get res "id"))) (if (nil? v) agent-id v)))
+                        (phase (if (or (nil? phase0) (= phase0 "")) "idle" phase0)))
+                    (let ((assistant? (and (not (nil? last-turn))
+                                           (let ((role (w/get last-turn "role")))
+                                             (or (= role "assistant") (not (nil? (w/get last-turn "reply"))))))))
+                      (let ((complete (and assistant?
+                                           (let ((lp (str (if (nil? (w/get last-turn "phase")) (w/get last-turn "status") (w/get last-turn "phase")))))
+                                             (or (= lp "done") (= lp "finished") (= lp "completed") (= lp "complete")
+                                                 (= lp "reply") (= lp "failed") (= lp "error") (= lp "stopped")
+                                                 (= lp "canceled") (= lp "cancelled"))))))
+                        (list
+                          (list :id (str agent-id2))
+                          (list :agent_id (str agent-id2))
+                          (list :provider (if (= (w/get origin "provider") "theseus") "theseus" "acp"))
+                          (list :title (let ((v (w/get res "title"))) (if (or (nil? v) (= v "")) agent-id v)))
+                          (list :workspace (let ((v (w/get res "workspace"))) (if (nil? v) (w/get origin "project") v)))
+                          (list :model (w/get res "model"))
+                          (list :phase phase)
+                          (list :device (let ((v (w/get res "device"))) (if (nil? v) (w/get origin "device") v)))
+                          (list :owner (let ((v (w/get res "owner"))) (if (nil? v) (w/get origin "owner") v)))
+                          (list :desktop (let ((v (w/get res "desktop"))) (if (nil? v) (w/get origin "desktop") v)))
+                          (list :lastTurn last-turn)
+                          (list :complete complete)
+                          (list :principal (w/principal ctx))))))))))))))
+
+(defun w/agents-status (ctx args)
+  (let ((id (w/arg-trim args :agent_id)))
+    (if (= id "") (w/invalid "agent_id is required" nil)
+        (w/agent-status ctx id))))
+
+(defun w/agents-batch-list (ctx ids results)
+  (if (or (nil? ids) (= (w/count ids) 0))
+      results
+      (let ((id (str (first ids))))
+        (let ((r (w/agent-status ctx id)))
+          (let ((row (if (w/err? r)
+                         (list (list :agent_id id) (list :phase "unknown") (list :complete #f)
+                               (list :error (list (list :code (w/get (w/get r "__mcp_error") "code"))
+                                                  (list :message (w/get (w/get r "__mcp_error") "message")))))
+                         r)))
+            (w/agents-batch-list ctx (rest ids) (append results (list row))))))))
+
+(defun w/agents-batch (ctx args)
+  (let ((ids (w/vec (field args :agent_ids))))
+    (cond
+      ((= (w/count ids) 0) (w/invalid "agent_ids must be a non-empty array" nil))
+      ((> (w/count ids) 20) (w/invalid "agent_ids exceeds the 20-agent batch bound" nil))
+      (else
+       (let ((rows (w/agents-batch-list ctx ids (list))))
+         (let ((complete (> (w/count (filter-with 'w/batch-complete #t rows)) 0)))
+           (let ((all-complete (= (w/count (filter-with 'w/batch-complete #t rows)) (w/count rows))))
+             (let ((bid (str (if (nil? (field args :batch_id)) (str "batch-" (w/trim (let ((r (w/exec "cat /proc/sys/kernel/random/uuid"))) (if (field r :ok) (field r :stdout) "")))) (field args :batch_id)))))
+               (list
+                 (list :batch_id bid)
+                 (list :status (if all-complete "complete" "pending"))
+                 (list :complete all-complete)
+                 (list :pending (map-with 'w/agent-id-only #t (filter-with 'w/batch-pending #t rows)))
+                 (list :waited_ms 0)
+                 (list :checked_at (w/now-iso))
+                 (list :principal (w/principal ctx))
+                 (list :agents rows))))))))))
+
+(defun w/batch-complete (row _)
+  (= (w/get row "complete") #t))
+
+(defun w/batch-pending (row _)
+  (not (= (w/get row "complete") #t)))
+
+(defun w/agent-id-only (row _)
+  (w/get row "agent_id"))
+
+(defun w/agents-send (ctx args)
+  (let ((id (w/arg-trim args :agent_id))
+        (prompt (w/arg-trim args :prompt)))
+    (cond
+      ((= id "") (w/invalid "agent_id is required" nil))
+      ((= prompt "") (w/invalid "prompt is required" nil))
+      (else
+       (let ((origin (w/origin-for-id ctx id)))
+         (let ((delivery (w/arg-string args :delivery "followUp"))
+               (did (str "dispatch-" (w/trim (let ((r (w/exec "cat /proc/sys/kernel/random/uuid"))) (if (field r :ok) (field r :stdout) ""))))))
+           (let ((params (list (list :sessionId id)
+                               (list :prompt (list (list (list :type "text") (list :text prompt))))
+                               (list :delivery (if (= delivery "steer") "steer" "followUp"))
+                               (list :dispatch_id did))))
+             (let ((r (w/acp-call ctx origin "session/prompt" params 120000)))
+               (if (w/err? r)
+                   r
+                   (list
+                     (list :status "accepted")
+                     (list :state (let ((v (w/get r "state"))) (if (nil? v) "accepted" v)))
+                     (list :dispatch_id (let ((v (w/get r "dispatch_id"))) (if (nil? v) did v)))
+                     (list :receipt_id (let ((v (w/get r "dispatch_id"))) (if (nil? v) did v)))
+                     (list :delivery delivery)
+                     (list :agent_id id)
+                     (list :accepted_at (w/now-iso))
+                     (list :provider (if (= (w/get origin "provider") "theseus") "theseus" "acp"))
+                     (list :idempotent_replay #f)
+                     (list :no_pi_fallback (= (w/get origin "provider") "theseus"))))))))))))
+
+(defun w/agents-interrupt (ctx args)
+  (let ((id (w/arg-trim args :agent_id)))
+    (if (= id "") (w/invalid "agent_id is required" nil)
+        (let ((origin (w/origin-for-id ctx id)))
+          (let ((r (w/acp-call ctx origin "session/cancel" (list (list :sessionId id)) 30000)))
+            (if (w/err? r)
+                r
+                (list
+                  (list :status "interrupt_requested")
+                  (list :agent_id id)
+                  (list :requested_at (w/now-iso))
+                  (list :confirmed_interrupted #f)
+                  (list :provider (if (= (w/get origin "provider") "theseus") "theseus" "acp"))
+                  (list :note "ACP accepted the cancel request; this is not evidence the agent stopped."))))))))
+
+(defun w/agents-events (ctx args)
+  (let ((limit (w/max 1 (w/min (w/to-number (field args :limit) 50) 200)))
+        (requested (w/arg-trim args :agent_id)))
+    (let ((all (w/agent-visible ctx)))
+      (if (w/err? all) all
+          (let ((rows (if (= requested "")
+                          (field all :rows)
+                          (filter-with 'w/agent-id-only requested (field all :rows)))))
+            (list
+              (list :provider "acp")
+              (list :schema "mycelium.agent.events.v1")
+              (list :desktop (if (nil? (field args :desktop)) nil (field args :desktop)))
+              (list :principal (w/principal ctx))
+              (list :events (list))
+              (list :total_fetched 0)
+              (list :cursor (w/url-b64-encode "{\"at_ms\":0,\"seen\":[]}"))
+              (list :next #f)
+              (list :notification_only #t)
+              (list :note "Notification-only. A completed turn is not a completed task and does not dispatch work.")))))))
+
+(defun w/agents-dispatch (ctx args)
+  (let ((did (w/arg-trim args :dispatch_id))
+        (device (w/arg-string args :device "agora-one")))
+    (if (not (w/prefix? did "dispatch-"))
+        (w/invalid "dispatch_id must look like dispatch-<uuid>" (list (list :dispatch_id did)))
+        (if (not (= device "agora-one"))
+            (w/unavailable "dispatch readback is only available on the device that owns the receipt"
+              (list (list :device device) (list :supported (list "agora-one"))))
+            (let ((path (str (w/env ctx :home nil) "/.pi/agent/fleet/receipts/" did ".json")))
+              (let ((text (w/read-file path)))
+                (if (nil? text)
+                    (w/not-found "dispatch receipt not found" (list (list :dispatch_id did)))
+                    (let ((receipt (w/json-or-nil (w/trim text))))
+                      (list
+                        (list :dispatch_id did)
+                        (list :device device)
+                        (list :receipt receipt)
+                        (list :events (list))
+                        (list :derived_status (if (nil? receipt) nil (w/get receipt "status")))
+                        (list :note "A receipt is a delivery record, not a completion claim. Completion belongs to the agent's transcript."))))))))))
+
+(defun w/agents-create (ctx args force-theseus)
+  (let ((provider (if force-theseus "theseus" (w/arg-string args :provider "pi")))
+        (task (w/arg-string args :task (w/arg-string args :prompt "")))
+        (project (w/arg-trim args :project))
+        (name (w/arg-string args :name (str "agent-" (w/head (w/trim (let ((r (w/exec "cat /proc/sys/kernel/random/uuid"))) (if (field r :ok) (field r :stdout) ""))) 8)))))
+    (cond
+      ((not (or (= provider "pi") (= provider "theseus")))
+       (w/unavailable "this connector cannot create that provider"
+         (list (list :provider provider) (list :supported (list "pi" "theseus")))))
+      ((= task "") (w/invalid "task is required" nil))
+      ((= project "") (w/invalid "project is required" nil))
+      (else
+       (let ((origins (w/origins ctx)))
+         (let ((origin (if (= provider "theseus")
+                           (let ((cand (filter-with 'w/origin-theseus-project project origins)))
+                             (let ((c (if (not (nil? (w/get args "device")))
+                                          (filter-with 'w/origin-device (str (w/get args "device")) cand) cand)))
+                               (if (> (w/count c) 0) (first c) nil)))
+                           (let ((cand (filter-with 'w/origin-device-str (w/arg-string args :device "") origins)))
+                             (if (> (w/count cand) 0) (first cand) (first origins))))))
+           (if (nil? origin)
+               (w/denied "project is not an authorized native Theseus pinned worktree"
+                 (list (list :project project) (list :provider provider)))
+               (let ((new-params (list (list :cwd project) (list :name name) (list :model (field args :model)) (list :provider provider))))
+                 (let ((created (w/acp-call ctx origin "session/new" new-params 90000)))
+                   (if (w/err? created)
+                       created
+                       (let ((sid (let ((v (w/get created "sessionId"))) (if (nil? v) (w/get created "agentId") v))))
+                         (if (or (nil? sid) (= (str sid) ""))
+                             (w/unavailable "provider returned no agent id" (list (list :created created)))
+                             (let ((did (str "dispatch-" (w/trim (let ((r (w/exec "cat /proc/sys/kernel/random/uuid"))) (if (field r :ok) (field r :stdout) ""))))))
+                               (let ((prompted (w/acp-call ctx origin "session/prompt"
+                                                 (list (list :sessionId (str sid))
+                                                       (list :prompt (list (list (list :type "text") (list :text task))))
+                                                       (list :delivery "followUp")
+                                                       (list :dispatch_id did))
+                                                 120000)))
+                                 (if (w/err? prompted)
+                                     prompted
+                                     (list
+                                       (list :status "accepted")
+                                       (list :provider provider)
+                                       (list :agent_id (str sid))
+                                       (list :session_id (str sid))
+                                       (list :project project)
+                                       (list :name name)
+                                       (list :model (field args :model))
+                                       (list :accepted_at (w/now-iso))
+                                       (list :initial_task (list (list :status "accepted") (list :length (length (string-chars task)))))
+                                       (list :principal (w/principal ctx))
+                                       (list :idempotent_replay #f)))))))))))))))))
+(defun w/origin-theseus-project (o project)
+  (and (= (str (w/get o "provider")) "theseus")
+       (= (str (w/get o "project")) (str project))))
+
+(defun w/origin-device (o device)
+  (= (str (w/get o "device")) (str device)))
+
+(defun w/origin-device-str (o device)
+  (or (= device "") (= (str (w/get o "device")) device)))
+
+(defun w/agents-create-tool (ctx args)
+  (w/agents-create ctx args #f))
+
+(defun w/agents-create-native (ctx args)
+  (w/agents-create ctx args #t))
 
 ;;; ---------------------------------------------------------------------------
 ;;; entrypoint
@@ -1499,9 +3702,58 @@
 (defun w/dispatch (tool args ctx)
   (cond
     ((= tool "desktops_list") (w/desktops-list ctx args))
+    ((= tool "desktops_select") (w/desktops-select ctx args))
+    ((= tool "tasks_create") (w/tasks-create ctx args))
+    ((= tool "tasks_update") (w/tasks-update ctx args))
+    ((= tool "tasks_dependency") (w/tasks-dependency ctx args))
+    ((= tool "tasks_claim") (w/tasks-claim ctx args))
+    ((= tool "tasks_bulk") (w/tasks-bulk ctx args))
+    ((= tool "tasks_propose") (w/tasks-propose ctx args))
+    ((= tool "tasks_close") (w/tasks-close ctx args))
+    ((= tool "docs_create_sample") (w/docs-create-sample ctx args))
+    ((= tool "docs_edit_blocks") (w/docs-edit-blocks ctx args))
+    ((= tool "sheets_edit_cells") (w/sheets-edit-cells ctx args))
+    ((= tool "providers_list") (w/providers-list ctx args))
+    ((= tool "providers_inspect") (w/providers-inspect ctx args))
+    ((= tool "providers_invoke") (w/providers-invoke ctx args))
+    ((= tool "journals_list") (w/journals-call ctx tool args))
+    ((= tool "journals_read") (w/journals-call ctx tool args))
+    ((= tool "journals_open") (w/journals-call ctx tool args))
+    ((= tool "journals_create") (w/journals-call ctx tool args))
+    ((= tool "journals_edit") (w/journals-call ctx tool args))
+    ((= tool "journals_callables") (w/journals-call ctx tool args))
+    ((= tool "journals_schema") (w/journals-call ctx tool args))
+    ((= tool "journals_run") (w/journals-call ctx tool args))
+    ((= tool "journals_result") (w/journals-call ctx tool args))
+    ((= tool "journals_cancel") (w/journals-call ctx tool args))
+    ((= tool "agents_dispatch") (w/agents-dispatch ctx args))
+    ((= tool "agents_list") (w/agents-list ctx args))
+    ((= tool "agents_get") (w/agents-get ctx args))
+    ((= tool "agents_create") (w/agents-create-tool ctx args))
+    ((= tool "agents_create_native") (w/agents-create-native ctx args))
+    ((= tool "agents_status") (w/agents-status ctx args))
+    ((= tool "agents_batch") (w/agents-batch ctx args))
+    ((= tool "agents_send") (w/agents-send ctx args))
+    ((= tool "agents_transcript") (w/agents-transcript ctx args))
+    ((= tool "agents_interrupt") (w/agents-interrupt ctx args))
+    ((= tool "agents_events") (w/agents-events ctx args))
     ((= tool "vfs_list") (w/vfs-list ctx args))
     ((= tool "vfs_stat") (w/vfs-stat ctx args))
     ((= tool "vfs_read") (w/vfs-read ctx args))
+    ((= tool "vfs_get") (w/vfs-get ctx args))
+    ((= tool "vfs_search") (w/vfs-search ctx args))
+    ((= tool "vfs_mkdir") (w/vfs-mkdir ctx args))
+    ((= tool "vfs_write") (w/vfs-write ctx args))
+    ((= tool "vfs_upload") (w/vfs-upload ctx args))
+    ((= tool "vfs_upload_begin") (w/vfs-upload-begin ctx args))
+    ((= tool "vfs_upload_chunk") (w/vfs-upload-chunk ctx args))
+    ((= tool "vfs_upload_status") (w/vfs-upload-status ctx args))
+    ((= tool "vfs_upload_finalize") (w/vfs-upload-finalize ctx args))
+    ((= tool "vfs_upload_abort") (w/vfs-upload-abort ctx args))
+    ((= tool "media_recent") (w/media-recent ctx args))
+    ((= tool "media_stage") (w/media-stage ctx args))
+    ((= tool "media_pin") (w/media-pin ctx args))
+    ((= tool "media_view") (w/media-view ctx args))
     ((= tool "docs_list") (w/docs-list ctx args))
     ((= tool "docs_read") (w/docs-read ctx args))
     ((= tool "sheets_read") (w/sheets-read ctx args))

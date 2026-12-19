@@ -139,6 +139,18 @@ async fn main() -> anyhow::Result<()> {
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))
         .route("/readyz", get(health))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth_protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(oauth_protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth_authorization_server),
+        )
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(&listen).await?;
@@ -186,6 +198,15 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
         .get("params")
         .and_then(|params| params.get("name"))
         .and_then(Value::as_str);
+    let required_scope = if method == "tools/call" {
+        tool.map(required_scope_for_tool).unwrap_or("mcp:read")
+    } else {
+        "mcp:read"
+    };
+    let headers = match authenticate_bearer(&app, &headers, &request_id, required_scope).await {
+        Ok(headers) => headers,
+        Err(response) => return response,
+    };
     let control = tool.map(is_control_tool).unwrap_or(false);
 
     let permit = match acquire(app.clone(), control).await {
@@ -205,10 +226,16 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
         }
     };
 
-    let merge_catalog = method == "tools/list" && app.cfg.wit_catalog && app.wit.is_some();
-    let replay_safe = method != "tools/call" || tool.map(is_replay_safe_tool).unwrap_or(false);
-    let response = if method == "tools/call" {
-        match tool {
+    let response = match method {
+        "initialize" => local_initialize(&request_id),
+        "notifications/initialized" | "notifications/cancelled" => Response::builder()
+            .status(StatusCode::ACCEPTED)
+            .body(axum::body::Body::empty())
+            .unwrap(),
+        "ping" => json_response(StatusCode::OK, json!({"jsonrpc":"2.0","id":request_id,"result":{}})),
+        "tools/list" => local_tools_list(&app, &headers, &request_id),
+        "resources/list" => local_resources_list(&headers, &request_id),
+        "tools/call" => match tool {
             Some(name)
                 if app.cfg.native == NativeMode::Directors && directors::is_native_read(name) =>
             {
@@ -220,20 +247,25 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             Some(name) if wit_native_enabled(&app, name) => {
                 native_wit(&app, &headers, &request, &request_id, name).await
             }
-            _ => {
-                let response = proxy(&app, &headers, &body, control, false, replay_safe).await;
-                if tool
-                    .map(|name| name.starts_with("directors_"))
-                    .unwrap_or(false)
-                {
-                    app.director_cache.invalidate().await;
-                }
-                app.wit_cache.lock().await.clear();
-                response
-            }
-        }
-    } else {
-        proxy(&app, &headers, &body, control, merge_catalog, replay_safe).await
+            Some(name) => json_response(
+                StatusCode::OK,
+                rpc_error(
+                    request_id.clone(),
+                    -32601,
+                    format!("unknown or unsupported tool: {name}"),
+                    Some(json!({"tool": name})),
+                    Some("not_found"),
+                ),
+            ),
+            None => json_response(
+                StatusCode::OK,
+                rpc_error(request_id.clone(), -32602, "tools/call requires params.name", None, Some("invalid")),
+            ),
+        },
+        _ => json_response(
+            StatusCode::OK,
+            rpc_error(request_id.clone(), -32601, format!("unknown method: {method}"), None, Some("not_found")),
+        ),
     };
     drop(permit);
     response
@@ -272,11 +304,100 @@ fn is_gateway_native_tool(name: &str) -> bool {
     loam_native_tool(name) || name == "tasks_move"
 }
 
-fn local_required_scope(name: &str) -> &'static str {
+fn tool_consent(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match name {
-        "tasks_move" | "loam_image_eval" => "mcp:tasks:write",
-        _ => "mcp:read",
+        "auth_whoami" | "tool_list" | "tool_call" => Some(("identity", "whoami", "read")),
+        "directors_list" => Some(("directors", "list", "read")),
+        "directors_get" => Some(("directors", "get", "read")),
+        "directors_inspect" => Some(("directors", "inspect", "read")),
+        "tasks_list" => Some(("tasks", "list", "read")),
+        "tasks_get" => Some(("tasks", "get", "read")),
+        "tasks_objective" => Some(("tasks", "objective", "read")),
+        "tasks_manifest" => Some(("tasks", "manifest", "read")),
+        "tasks_stats" => Some(("tasks", "stats", "read")),
+        "tasks_create" => Some(("tasks", "create", "write")),
+        "tasks_update" => Some(("tasks", "update", "write")),
+        "tasks_move" => Some(("tasks", "move", "write")),
+        "tasks_dependency" => Some(("tasks", "dependency", "write")),
+        "tasks_claim" => Some(("tasks", "claim", "write")),
+        "tasks_propose" => Some(("tasks", "propose", "write")),
+        "tasks_bulk" => Some(("tasks", "bulk", "write")),
+        "tasks_close" => Some(("tasks", "close", "sensitive")),
+        "agents_dispatch" => Some(("agents", "dispatch", "read")),
+        "agents_list" => Some(("agents", "list", "read")),
+        "agents_get" => Some(("agents", "get", "read")),
+        "agents_create" | "agents_create_native" => Some(("agents", "create", "write")),
+        "agents_status" => Some(("agents", "status", "read")),
+        "agents_batch" => Some(("agents", "batch", "read")),
+        "agents_send" => Some(("agents", "send", "write")),
+        "agents_transcript" => Some(("agents", "transcript", "read")),
+        "agents_interrupt" => Some(("agents", "interrupt", "write")),
+        "agents_events" => Some(("agents", "events", "read")),
+        "vfs_list" => Some(("vfs", "list", "read")),
+        "vfs_stat" => Some(("vfs", "stat", "read")),
+        "vfs_read" => Some(("vfs", "read", "read")),
+        "vfs_get" => Some(("vfs", "get", "read")),
+        "vfs_search" => Some(("vfs", "search", "read")),
+        "vfs_mkdir" => Some(("vfs", "mkdir", "write")),
+        "vfs_write" => Some(("vfs", "write", "write")),
+        "vfs_upload" | "vfs_upload_begin" | "vfs_upload_chunk" | "vfs_upload_status"
+        | "vfs_upload_finalize" | "vfs_upload_abort" => Some(("vfs", "upload", "write")),
+        "media_recent" => Some(("media", "recent", "read")),
+        "media_stage" => Some(("media", "stage", "write")),
+        "media_pin" => Some(("media", "pin", "write")),
+        "media_view" => Some(("media", "view", "read")),
+        "docs_list" => Some(("docs", "list", "read")),
+        "docs_read" => Some(("docs", "read", "read")),
+        "docs_create_sample" => Some(("docs", "create", "write")),
+        "docs_edit_blocks" => Some(("docs", "edit", "write")),
+        "sheets_read" => Some(("sheets", "read", "read")),
+        "sheets_edit_cells" => Some(("sheets", "edit", "write")),
+        "providers_list" => Some(("providers", "list", "read")),
+        "providers_inspect" => Some(("providers", "inspect", "read")),
+        "providers_invoke" => Some(("providers", "invoke", "write")),
+        "desktops_list" => Some(("desktops", "list", "read")),
+        "desktops_select" => Some(("desktops", "select", "read")),
+        "journals_list" => Some(("journals", "list", "read")),
+        "journals_read" => Some(("journals", "read", "read")),
+        "journals_open" => Some(("journals", "open", "read")),
+        "journals_callables" => Some(("journals", "callables", "read")),
+        "journals_schema" => Some(("journals", "schema", "read")),
+        "journals_result" => Some(("journals", "result", "read")),
+        "journals_create" => Some(("journals", "create", "write")),
+        "journals_edit" => Some(("journals", "edit", "write")),
+        "journals_run" => Some(("journals", "run", "write")),
+        "journals_cancel" => Some(("journals", "cancel", "write")),
+        "loam_images_list" => Some(("vfs", "list", "read")),
+        "loam_image_eval" => Some(("vfs", "write", "write")),
+        _ => None,
     }
+}
+
+fn required_scope_for_tool(name: &str) -> &'static str {
+    match name {
+        "agents_create" | "agents_create_native" | "agents_send" | "agents_interrupt"
+        | "tasks_close" => "mcp:write",
+        _ => match tool_consent(name) {
+            Some((_, _, "write" | "sensitive")) => "mcp:write",
+            _ => "mcp:read",
+        },
+    }
+}
+
+fn scope_satisfies(available: &str, required: &str) -> bool {
+    available == required
+        || (required == "mcp:write"
+            && matches!(
+                available,
+                "mcp:dispatch"
+                    | "mcp:interrupt"
+                    | "mcp:tasks:write"
+                    | "mcp:tasks:sensitive"
+            ))
+}
+
+fn local_required_scope(name: &str) -> &'static str {
+    required_scope_for_tool(name)
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
@@ -289,7 +410,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
 fn header_scopes_allow(headers: &HeaderMap, scope: &str) -> bool {
     header_str(headers, "x-mycelium-scopes")
         .split_whitespace()
-        .any(|value| value == scope)
+        .any(|value| scope_satisfies(value, scope))
 }
 
 fn consent_operation_allow(consent: &Value, resource: &str, operations: &[&str]) -> bool {
@@ -298,6 +419,7 @@ fn consent_operation_allow(consent: &Value, resource: &str, operations: &[&str])
     };
     entries.iter().any(|entry| {
         entry.get("resource").and_then(Value::as_str) == Some(resource)
+            && entry.get("revision").and_then(Value::as_u64) == Some(9)
             && entry
                 .get("operations")
                 .and_then(Value::as_array)
@@ -319,9 +441,6 @@ fn header_consent_allows(headers: &HeaderMap, tool: &str) -> bool {
         return false;
     };
     match tool {
-        // Existing tasks-write consent covered update/bulk before move was
-        // projected; accepting that legacy grant avoids forcing re-consent for
-        // an operation already inside the same write scope.
         "tasks_move" => consent_operation_allow(&consent, "tasks", &["move", "update", "bulk"]),
         "loam_images_list" => {
             consent_operation_allow(&consent, "vfs", &["list", "read"])
@@ -331,60 +450,443 @@ fn header_consent_allows(headers: &HeaderMap, tool: &str) -> bool {
             consent_operation_allow(&consent, "vfs", &["write", "upload"])
                 || consent_operation_allow(&consent, "tasks", &["update", "bulk"])
         }
-        _ => false,
+        _ => match tool_consent(tool) {
+            Some((resource, operation, _)) => {
+                consent_operation_allow(&consent, resource, &[operation])
+            }
+            None => false,
+        },
+    }
+}
+
+fn make_auth_entry(principal: String, tool: &str) -> AuthEntry {
+    AuthEntry {
+        at: Instant::now(),
+        principal,
+        tools: vec![tool.to_string()],
     }
 }
 
 fn local_tool_visible(headers: &HeaderMap, tool: &str) -> bool {
     !header_str(headers, "x-mycelium-principal").trim().is_empty()
-        && header_scopes_allow(headers, local_required_scope(tool))
+        && header_scopes_allow(headers, required_scope_for_tool(tool))
         && header_consent_allows(headers, tool)
 }
 
-fn authorize_local(headers: &HeaderMap, tool: &str) -> Result<AuthEntry, Response> {
-    let principal = header_str(headers, "x-mycelium-principal").trim().to_string();
-    if principal.is_empty() {
-        return Err(json_response(
-            StatusCode::UNAUTHORIZED,
-            rpc_error(
-                Value::Null,
-                -32001,
-                "authenticated principal is required",
-                Some(json!({"tool": tool})),
-                Some("unauthorized"),
-            ),
-        ));
+fn fpl_auth_vouch_url() -> String {
+    std::env::var("MYCELIUM_FPL_AUTH_VOUCH_URL")
+        .unwrap_or_else(|_| "https://sso.fpl.dev/vouch".to_string())
+}
+
+fn resource_metadata_url() -> String {
+    std::env::var("MYCELIUM_MCP_RESOURCE_METADATA_URL")
+        .unwrap_or_else(|_| "https://mcp.fpl.dev/.well-known/oauth-protected-resource".to_string())
+}
+
+fn audience_url() -> String {
+    std::env::var("MYCELIUM_MCP_AUDIENCE")
+        .unwrap_or_else(|_| "https://mcp.fpl.dev/mcp".to_string())
+}
+
+async fn oauth_protected_resource() -> Response {
+    json_response(
+        StatusCode::OK,
+        json!({
+            "resource": audience_url(),
+            "authorization_servers": ["https://sso.fpl.dev"],
+            "scopes_supported": ["mcp:read", "mcp:write", "mcp:desktop"],
+            "bearer_methods_supported": ["header"],
+            "resource_name": "Mycelium MCP"
+        }),
+    )
+}
+
+async fn oauth_authorization_server() -> Response {
+    json_response(
+        StatusCode::OK,
+        json!({
+            "issuer": "https://sso.fpl.dev",
+            "authorization_endpoint": "https://sso.fpl.dev/authorize",
+            "token_endpoint": "https://sso.fpl.dev/token",
+            "registration_endpoint": "https://sso.fpl.dev/register",
+            "userinfo_endpoint": "https://sso.fpl.dev/userinfo",
+            "jwks_uri": "https://sso.fpl.dev/.well-known/jwks.json",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+            "scopes_supported": [
+                "openid",
+                "email",
+                "profile",
+                "mcp:discover",
+                "mcp:read",
+                "mcp:write",
+                "mcp:desktop",
+                "mcp:dispatch",
+                "mcp:interrupt",
+                "mcp:tasks:write",
+                "mcp:tasks:sensitive",
+                "offline_access"
+            ]
+        }),
+    )
+}
+
+fn auth_http_error(
+    status: StatusCode,
+    request_id: Value,
+    code: i64,
+    message: &str,
+    kind: &str,
+) -> Response {
+    let mut response = json_response(
+        status,
+        rpc_error(
+            request_id,
+            code,
+            message,
+            Some(json!({"resource_metadata": resource_metadata_url()})),
+            Some(kind),
+        ),
+    );
+    let challenge = if status == StatusCode::UNAUTHORIZED {
+        format!(
+            "Bearer resource_metadata=\"{}\", scope=\"mcp:read mcp:write\"",
+            resource_metadata_url()
+        )
+    } else {
+        format!(
+            "Bearer error=\"insufficient_scope\", resource_metadata=\"{}\", scope=\"mcp:read mcp:write\"",
+            resource_metadata_url()
+        )
+    };
+    if let Ok(value) = HeaderValue::from_str(&challenge) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("www-authenticate"), value);
     }
-    if !header_scopes_allow(headers, local_required_scope(tool)) {
-        return Err(json_response(
-            StatusCode::OK,
-            rpc_error(
-                Value::Null,
+    response
+}
+
+fn scope_list(value: Option<&Value>, only_mcp: bool) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|scope| !only_mcp || scope.starts_with("mcp:"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+async fn vouch_bearer(app: &Shared, token: &str, scope: &str) -> Result<Value, StatusCode> {
+    let response = app
+        .http
+        .get(fpl_auth_vouch_url())
+        .query(&[("scope", scope)])
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|error| {
+            warn!(%error, scope, "fpl-auth vouch request failed");
+            StatusCode::SERVICE_UNAVAILABLE
+        })?;
+    if !response.status().is_success() {
+        return Err(response.status());
+    }
+    response.json::<Value>().await.map_err(|error| {
+        warn!(%error, scope, "fpl-auth vouch returned invalid JSON");
+        StatusCode::SERVICE_UNAVAILABLE
+    })
+}
+
+fn synthetic_identity_headers(
+    vouch: &Value,
+    client_id: &str,
+    scopes: &[String],
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let email = vouch.get("email").and_then(Value::as_str).unwrap_or("");
+    let subject = vouch.get("subject").and_then(Value::as_str).unwrap_or("");
+    let tenant = std::env::var("MYCELIUM_MCP_DEFAULT_TENANT")
+        .unwrap_or_else(|_| "fpl".to_string());
+    let audience = audience_url();
+    let values = [
+        ("x-mycelium-principal", email.to_string()),
+        ("x-mycelium-issuer", "https://sso.fpl.dev".to_string()),
+        ("x-mycelium-subject", subject.to_string()),
+        (
+            "x-mycelium-client",
+            if client_id.is_empty() {
+                "fpl-auth".to_string()
+            } else {
+                client_id.to_string()
+            },
+        ),
+        ("x-mycelium-audience", audience),
+        ("x-mycelium-tenant", tenant),
+        ("x-mycelium-scopes", scopes.join(" ")),
+    ];
+    for (name, value) in values {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+    headers
+}
+
+async fn authenticate_bearer(
+    app: &Shared,
+    incoming: &HeaderMap,
+    request_id: &Value,
+    required_scope: &str,
+) -> Result<HeaderMap, Response> {
+    let header = header_str(incoming, "authorization").trim();
+    let token = header
+        .strip_prefix("Bearer ")
+        .or_else(|| header.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(token) = token else {
+        return Err(auth_http_error(
+            StatusCode::UNAUTHORIZED,
+            request_id.clone(),
+            -32001,
+            "OAuth bearer token is required",
+            "unauthorized",
+        ));
+    };
+    let mut effective_scopes;
+    let mut client_id;
+    match vouch_bearer(app, token, required_scope).await {
+        Ok(vouch) => {
+            client_id = vouch
+                .get("client_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            effective_scopes = scope_list(vouch.get("token_scopes"), true);
+            if effective_scopes.is_empty() {
+                effective_scopes = scope_list(vouch.get("scopes"), true);
+            }
+            if !effective_scopes
+                .iter()
+                .any(|scope| scope_satisfies(scope, required_scope))
+            {
+                return Err(auth_http_error(
+                    StatusCode::FORBIDDEN,
+                    request_id.clone(),
+                    -32003,
+                    "OAuth scope does not cover this operation",
+                    "authorization",
+                ));
+            }
+            return Ok(synthetic_identity_headers(
+                &vouch,
+                &client_id,
+                &effective_scopes,
+            ));
+        }
+        Err(StatusCode::FORBIDDEN) => {
+            // First-party chat still presents its existing OIDC access token.
+            // Authenticate that token as a librechat client and use the user's
+            // current fpl-auth Mycelium grants; public OAuth clients must carry
+            // the MCP scope on the access token itself.
+            if let Ok(vouch) = vouch_bearer(app, token, "oidc:librechat").await {
+                client_id = vouch
+                    .get("client_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if client_id == "librechat" {
+                    effective_scopes = scope_list(vouch.get("scopes"), true);
+                    if effective_scopes
+                        .iter()
+                        .any(|scope| scope_satisfies(scope, required_scope))
+                    {
+                        return Ok(synthetic_identity_headers(
+                            &vouch,
+                            &client_id,
+                            &effective_scopes,
+                        ));
+                    }
+                }
+            }
+            Err(auth_http_error(
+                StatusCode::FORBIDDEN,
+                request_id.clone(),
                 -32003,
                 "OAuth scope does not cover this operation",
-                Some(json!({"tool": tool, "required_scope": local_required_scope(tool)})),
-                Some("authorization"),
-            ),
+                "authorization",
+            ))
+        }
+        Err(StatusCode::UNAUTHORIZED) => Err(auth_http_error(
+            StatusCode::UNAUTHORIZED,
+            request_id.clone(),
+            -32001,
+            "OAuth bearer token is invalid or expired",
+            "unauthorized",
+        )),
+        Err(_) => Err(auth_http_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            request_id.clone(),
+            -32002,
+            "fpl-auth vouch is unavailable",
+            "dependency_unavailable",
+        )),
+    }
+}
+
+fn identity_gate(headers: &HeaderMap) -> Option<Response> {
+    let principal = header_str(headers, "x-mycelium-principal").trim().to_string();
+    if principal.is_empty() {
+        return Some(json_response(
+            StatusCode::UNAUTHORIZED,
+            rpc_error(Value::Null, -32001, "authenticated principal is required", None, Some("unauthorized")),
+        ));
+    }
+    let identities_raw = std::env::var("MYCELIUM_MCP_IDENTITIES").unwrap_or_default();
+    let identities: Value = if identities_raw.trim().is_empty() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        serde_json::from_str(&identities_raw).unwrap_or_else(|_| Value::Object(serde_json::Map::new()))
+    };
+    let identities_present = identities.as_object().is_some_and(|m| !m.is_empty());
+    let require_identity = std::env::var("MYCELIUM_MCP_REQUIRE_IDENTITY").map(|v| v == "1").unwrap_or(false);
+    if !require_identity && !identities_present {
+        return None;
+    }
+    let issuer = header_str(headers, "x-mycelium-issuer").trim();
+    let subject = header_str(headers, "x-mycelium-subject").trim();
+    let client = header_str(headers, "x-mycelium-client").trim();
+    let audience = header_str(headers, "x-mycelium-audience").trim();
+    let tenant = header_str(headers, "x-mycelium-tenant").trim();
+    let expected_audience = std::env::var("MYCELIUM_MCP_AUDIENCE").unwrap_or_else(|_| "https://mcp.fpl.dev/mcp".into());
+    let require_tenant = std::env::var("MYCELIUM_MCP_REQUIRE_TENANT").map(|v| v == "1").unwrap_or(false);
+    let mut missing = Vec::new();
+    if issuer.is_empty() || issuer == "local" { missing.push("issuer"); }
+    if subject.is_empty() { missing.push("subject"); }
+    if client.is_empty() { missing.push("client_id"); }
+    if audience != expected_audience { missing.push("audience"); }
+    if require_tenant && tenant.is_empty() { missing.push("tenant"); }
+    if !missing.is_empty() {
+        return Some(json_response(
+            StatusCode::UNAUTHORIZED,
+            rpc_error(Value::Null, -32001, "authenticated identity is incomplete", Some(json!({"missing": missing})), Some("unauthorized")),
+        ));
+    }
+    if let Some(expected) = identities.get(&principal) {
+        let exp_issuer = expected.get("issuer").and_then(Value::as_str).unwrap_or("");
+        let exp_subject = expected.get("subject").and_then(Value::as_str).unwrap_or("");
+        let exp_tenant = expected.get("tenant").and_then(Value::as_str).unwrap_or("");
+        if issuer != exp_issuer || subject != exp_subject || (!exp_tenant.is_empty() && tenant != exp_tenant) {
+            return Some(json_response(
+                StatusCode::OK,
+                rpc_error(Value::Null, -32003, "issuer/subject/tenant does not match the configured principal",
+                    Some(json!({"principal": principal, "issuer": issuer, "subject": subject, "tenant": tenant})), Some("authorization")),
+            ));
+        }
+    } else if identities_present {
+        return Some(json_response(
+            StatusCode::OK,
+            rpc_error(Value::Null, -32003, "principal has no configured issuer/subject binding",
+                Some(json!({"principal": principal})), Some("authorization")),
+        ));
+    }
+    None
+}
+
+fn authorize_local(headers: &HeaderMap, tool: &str) -> Result<AuthEntry, Response> {
+    if let Some(resp) = identity_gate(headers) {
+        return Err(resp);
+    }
+    let principal = header_str(headers, "x-mycelium-principal").trim().to_string();
+    let scope = required_scope_for_tool(tool);
+    if !header_scopes_allow(headers, scope) {
+        return Err(json_response(
+            StatusCode::OK,
+            rpc_error(Value::Null, -32003, "OAuth scope does not cover this operation",
+                Some(json!({"tool": tool, "required_scope": scope})), Some("authorization")),
         ));
     }
     if !header_consent_allows(headers, tool) {
         return Err(json_response(
             StatusCode::OK,
-            rpc_error(
-                Value::Null,
-                -32003,
-                "operation is not covered by the approved consent",
-                Some(json!({"tool": tool, "principal": principal})),
-                Some("authorization"),
-            ),
+            rpc_error(Value::Null, -32003, "operation is not covered by the approved consent",
+                Some(json!({"tool": tool, "principal": principal})), Some("authorization")),
         ));
     }
-    Ok(AuthEntry {
-        at: Instant::now(),
-        principal,
-        tools: vec![tool.to_string()],
-    })
+    Ok(make_auth_entry(principal, tool))
 }
+
+fn extra_tool_entries() -> Vec<(&'static str, &'static str, Value)> {
+    vec![
+        ("directors_list", "List authorized durable Director lanes with bounded status.",
+         json!({"type":"object","properties":{"desktop":{"type":"string"},"limit":{"type":"integer"},"cursor":{"type":"string"}},"additionalProperties":true})),
+        ("directors_get", "Inspect one durable Director lane.",
+         json!({"type":"object","properties":{"desktop":{"type":"string"},"director_id":{"type":"string"},"sprint":{"type":"string"}},"additionalProperties":true})),
+        ("directors_inspect", "Inspect one Director with detailed lane and model evidence.",
+         json!({"type":"object","properties":{"desktop":{"type":"string"},"director_id":{"type":"string"},"sprint":{"type":"string"}},"additionalProperties":true})),
+    ]
+}
+
+fn local_tools_list(app: &App, headers: &HeaderMap, request_id: &Value) -> Response {
+    if let Some(resp) = identity_gate(headers) {
+        return resp;
+    }
+    let mut tools = Vec::new();
+    if let Some(catalog) = app.wit.as_ref() {
+        for tool in catalog.tools() {
+            if !app.wit_families.contains(&tool.family) {
+                continue;
+            }
+            if local_tool_visible(headers, &tool.name) {
+                tools.push(wit::tool_entry(tool));
+            }
+        }
+    }
+    for (name, description, schema) in extra_tool_entries() {
+        if local_tool_visible(headers, name) {
+            tools.push(json!({"name": name, "description": description, "inputSchema": schema}));
+        }
+    }
+    json_response(
+        StatusCode::OK,
+        json!({"jsonrpc":"2.0","id":request_id,"result":{"tools": tools}}),
+    )
+}
+
+fn local_initialize(request_id: &Value) -> Response {
+    json_response(
+        StatusCode::OK,
+        json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {"listChanged": true}, "resources": {"subscribe": false, "listChanged": false}},
+                "serverInfo": {"name": "mycelium-mcp", "version": "0.1.0"},
+                "instructions": "Use agents_* for Mycelium sessions, tasks_* for bounded task state, providers_* and journals_* for native capabilities, and tasks_manifest for the exported command contract."
+            }
+        }),
+    )
+}
+
+fn local_resources_list(headers: &HeaderMap, request_id: &Value) -> Response {
+    if let Some(resp) = identity_gate(headers) {
+        return resp;
+    }
+    json_response(StatusCode::OK, json!({"jsonrpc":"2.0","id":request_id,"result":{"resources":[]}}))
+}
+
 
 fn is_replay_safe_tool(name: &str) -> bool {
     matches!(
@@ -469,6 +971,18 @@ fn wit_context_env() -> Value {
         ("docs_origin", "MYCELIUM_DOCS_ORIGIN"),
         ("docs_desktop", "MYCELIUM_MCP_DOCS_DESKTOP"),
         ("providers_dir", "MYCELIUM_MCP_PROVIDERS_DIR"),
+        ("allow_write", "MYCELIUM_MCP_ALLOW_WRITE"),
+        ("allow_sensitive", "MYCELIUM_MCP_ALLOW_SENSITIVE"),
+        ("write_task_projects", "MYCELIUM_MCP_WRITE_TASK_PROJECTS"),
+        ("acp_origin", "MYCELIUM_ACP_ORIGIN"),
+        ("acp_origins", "MYCELIUM_ACP_ORIGINS"),
+        ("acp_transport", "MYCELIUM_ACP_TRANSPORT"),
+        ("vfs_root", "MYCELIUM_VFS_ROOT"),
+        ("geode_socket", "GEODE_SOCKET"),
+        ("thesus_bin", "MYCELIUM_THESEUS_BIN"),
+        ("thesus_records", "MYCELIUM_THESEUS_RECORDS"),
+        ("thesus_workspace", "MYCELIUM_THESEUS_WORKSPACE"),
+        ("librarian", "MYCELIUM_LIBRARIAN"),
     ];
     let mut env = serde_json::Map::new();
     if let Ok(home) = std::env::var("HOME") {
@@ -903,121 +1417,8 @@ async fn native_director(
     }
 }
 
-async fn authorize(app: &Shared, headers: &HeaderMap, tool: &str) -> Result<AuthEntry, Response> {
-    if is_gateway_native_tool(tool) {
-        return authorize_local(headers, tool);
-    }
-    let key = header_hash(headers);
-    {
-        let cache = app.auth_cache.lock().await;
-        if let Some(entry) = cache.get(&key) {
-            if entry.at.elapsed() < app.cfg.auth_cache
-                && entry.tools.iter().any(|name| name == tool)
-            {
-                return Ok(entry.clone());
-            }
-        }
-    }
-    app.metrics.auth_checks.fetch_add(1, Ordering::Relaxed);
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": "gateway-auth",
-        "method": "tools/call",
-        "params": {
-            "name": "tool_list",
-            "arguments": {"query": "", "limit": 100}
-        }
-    });
-    let upstream = choose_upstream(app);
-    let mut builder = app.http.post(format!("{}/mcp", upstream.url)).json(&body);
-    builder = forward_headers(builder, headers);
-    let response = match builder.send().await {
-        Ok(response) => response,
-        Err(error) => {
-            app.metrics.upstream_errors.fetch_add(1, Ordering::Relaxed);
-            return Err(json_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                rpc_error(
-                    Value::Null,
-                    -32011,
-                    format!("authorization upstream unavailable: {error}"),
-                    Some(json!({"kind": "dependency_unavailable", "retryable": true})),
-                    Some("dependency_unavailable"),
-                ),
-            ));
-        }
-    };
-    let status = response.status();
-    let value: Value = match response.json().await {
-        Ok(value) => value,
-        Err(error) => {
-            return Err(json_response(
-                StatusCode::BAD_GATEWAY,
-                rpc_error(
-                    Value::Null,
-                    -32002,
-                    format!("authorization upstream returned invalid JSON: {error}"),
-                    None,
-                    Some("bad_gateway"),
-                ),
-            ))
-        }
-    };
-    if !status.is_success() {
-        return Err(json_response(status, value));
-    }
-    let structured = value
-        .get("result")
-        .and_then(|result| result.get("structuredContent"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let principal = structured
-        .get("principal")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if principal.is_empty() {
-        return Err(json_response(
-            StatusCode::UNAUTHORIZED,
-            rpc_error(
-                Value::Null,
-                -32001,
-                "authorization upstream did not return a principal",
-                None,
-                Some("unauthorized"),
-            ),
-        ));
-    }
-    let tools = structured
-        .get("tools")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("name").and_then(Value::as_str))
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if !tools.iter().any(|name| name == tool) {
-        return Err(json_response(
-            StatusCode::OK,
-            rpc_error(
-                Value::Null,
-                -32003,
-                "operation is not visible to the current principal, consent, Desktop or scope",
-                Some(json!({"tool": tool, "principal": principal})),
-                Some("authorization"),
-            ),
-        ));
-    }
-    let entry = AuthEntry {
-        at: Instant::now(),
-        principal,
-        tools,
-    };
-    app.auth_cache.lock().await.insert(key, entry.clone());
-    Ok(entry)
+async fn authorize(_app: &Shared, headers: &HeaderMap, tool: &str) -> Result<AuthEntry, Response> {
+    authorize_local(headers, tool)
 }
 
 fn header_hash(headers: &HeaderMap) -> u64 {
