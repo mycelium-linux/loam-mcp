@@ -49,6 +49,13 @@ struct AuthEntry {
     tools: Vec<String>,
 }
 
+#[derive(Clone, Default)]
+struct ExternalCatalog {
+    fetched_at: Option<Instant>,
+    tools: Vec<Value>,
+    endpoints: HashMap<String, String>,
+}
+
 struct App {
     cfg: Config,
     http: reqwest::Client,
@@ -64,6 +71,7 @@ struct App {
     wit: Option<Arc<wit::WitCatalog>>,
     wit_families: std::collections::BTreeSet<String>,
     wit_cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
+    external_catalog: Arc<Mutex<ExternalCatalog>>,
 }
 
 type Shared = Arc<App>;
@@ -130,6 +138,7 @@ async fn main() -> anyhow::Result<()> {
         wit,
         wit_families,
         wit_cache: Arc::new(Mutex::new(HashMap::new())),
+        external_catalog: Arc::new(Mutex::new(ExternalCatalog::default())),
     });
 
     if std::env::var("MYCELIUM_MCP_LOCAL_TOKEN")
@@ -249,7 +258,7 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             StatusCode::OK,
             json!({"jsonrpc":"2.0","id":request_id,"result":{}}),
         ),
-        "tools/list" => local_tools_list(&app, &headers, &request_id),
+        "tools/list" => local_tools_list(&app, &headers, &request_id).await,
         "resources/list" => local_resources_list(&headers, &request_id),
         "tools/call" => match tool {
             Some("auth_whoami") => native_whoami(&headers, &request_id),
@@ -264,16 +273,7 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             Some(name) if wit_native_enabled(&app, name) => {
                 native_wit(&app, &headers, &request, &request_id, name).await
             }
-            Some(name) => json_response(
-                StatusCode::OK,
-                rpc_error(
-                    request_id.clone(),
-                    -32601,
-                    format!("unknown or unsupported tool: {name}"),
-                    Some(json!({"tool": name})),
-                    Some("not_found"),
-                ),
-            ),
+            Some(name) => external_tool_call(&app, &headers, &request, &request_id, name).await,
             None => json_response(
                 StatusCode::OK,
                 rpc_error(
@@ -422,6 +422,9 @@ fn tool_consent(name: &str) -> Option<(&'static str, &'static str, &'static str)
 }
 
 fn required_scope_for_tool(name: &str) -> &'static str {
+    if name.contains("__") {
+        return "mcp:write";
+    }
     match name {
         "agents_create"
         | "agents_create_native"
@@ -1204,11 +1207,12 @@ fn extra_tool_entries() -> Vec<(&'static str, &'static str, Value)> {
     ]
 }
 
-fn local_tools_list(app: &App, headers: &HeaderMap, request_id: &Value) -> Response {
+async fn local_tools_list(app: &Shared, headers: &HeaderMap, request_id: &Value) -> Response {
     if let Some(resp) = identity_gate(headers) {
         return resp;
     }
     let mut tools = Vec::new();
+    let mut seen = HashSet::new();
     if let Some(catalog) = app.wit.as_ref() {
         for tool in catalog.tools() {
             if !app.wit_families.contains(&tool.family) {
@@ -1216,12 +1220,35 @@ fn local_tools_list(app: &App, headers: &HeaderMap, request_id: &Value) -> Respo
             }
             if local_tool_visible(headers, &tool.name) {
                 tools.push(wit::tool_entry(tool));
+                seen.insert(tool.name.clone());
             }
         }
     }
     for (name, description, schema) in extra_tool_entries() {
         if local_tool_visible(headers, name) {
             tools.push(json!({"name": name, "description": description, "inputSchema": schema}));
+            seen.insert(name.to_string());
+        }
+    }
+    if !header_str(headers, "x-mycelium-principal")
+        .trim()
+        .is_empty()
+        && header_scopes_allow(headers, "mcp:write")
+    {
+        match fetch_external_catalog(app, false).await {
+            Ok(catalog) => {
+                for tool in catalog.tools {
+                    let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if seen.insert(name.to_string()) {
+                        tools.push(tool);
+                    }
+                }
+            }
+            Err(error) => {
+                warn!(%error, "external MCP catalog unavailable; serving local tools only");
+            }
         }
     }
     json_response(
@@ -2405,6 +2432,181 @@ fn merge_wit_catalog(app: &Shared, headers: &HeaderMap, bytes: &Bytes) -> Vec<u8
         present.insert(tool.name.clone());
     }
     serde_json::to_vec(&value).unwrap_or_else(|_| bytes.to_vec())
+}
+
+async fn post_external_mcp(
+    http: &reqwest::Client,
+    url: &str,
+    payload: &Value,
+) -> Result<Value, String> {
+    let response = http
+        .post(url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", "loam-gateway-external")
+        .json(payload)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let text = response.text().await.map_err(|error| error.to_string())?;
+    if !status.is_success() {
+        return Err(format!(
+            "HTTP {status}: {}",
+            text.chars().take(200).collect::<String>()
+        ));
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty MCP response".into());
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(value);
+    }
+    let mut last = None;
+    for line in trimmed.lines() {
+        if let Some(data) = line.trim_start().strip_prefix("data:") {
+            let data = data.trim();
+            if !data.is_empty() && data != "[DONE]" {
+                if let Ok(value) = serde_json::from_str::<Value>(data) {
+                    last = Some(value);
+                }
+            }
+        }
+    }
+    last.ok_or_else(|| format!("MCP response was not JSON/SSE ({content_type})"))
+}
+
+async fn fetch_external_catalog(app: &Shared, force: bool) -> Result<ExternalCatalog, String> {
+    if app.cfg.external_mcp_urls.is_empty() {
+        return Ok(ExternalCatalog::default());
+    }
+    if !force {
+        let cache = app.external_catalog.lock().await;
+        if let Some(at) = cache.fetched_at {
+            if at.elapsed() < app.cfg.external_mcp_cache {
+                return Ok(cache.clone());
+            }
+        }
+    }
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": "external-catalog",
+        "method": "tools/list",
+        "params": {}
+    });
+    let mut out = ExternalCatalog {
+        fetched_at: Some(Instant::now()),
+        tools: Vec::new(),
+        endpoints: HashMap::new(),
+    };
+    let mut errors = Vec::new();
+    for url in &app.cfg.external_mcp_urls {
+        match post_external_mcp(&app.http, url, &request).await {
+            Ok(value) => {
+                let Some(tools) = value
+                    .get("result")
+                    .and_then(|result| result.get("tools"))
+                    .and_then(Value::as_array)
+                else {
+                    errors.push(format!("{url}: tools/list returned no tools array"));
+                    continue;
+                };
+                for tool in tools {
+                    let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if out.endpoints.contains_key(name) {
+                        continue;
+                    }
+                    out.endpoints.insert(name.to_string(), url.clone());
+                    out.tools.push(tool.clone());
+                }
+            }
+            Err(error) => errors.push(format!("{url}: {error}")),
+        }
+    }
+    if out.tools.is_empty() && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    let mut cache = app.external_catalog.lock().await;
+    *cache = out.clone();
+    Ok(out)
+}
+
+async fn external_tool_call(
+    app: &Shared,
+    headers: &HeaderMap,
+    request: &Value,
+    request_id: &Value,
+    name: &str,
+) -> Response {
+    if let Err(response) = authorize_local(headers, name) {
+        return response;
+    }
+    let mut endpoint = app
+        .external_catalog
+        .lock()
+        .await
+        .endpoints
+        .get(name)
+        .cloned();
+    if endpoint.is_none() {
+        if let Ok(catalog) = fetch_external_catalog(app, false).await {
+            endpoint = catalog.endpoints.get(name).cloned();
+        }
+    }
+    if endpoint.is_none() {
+        if let Ok(catalog) = fetch_external_catalog(app, true).await {
+            endpoint = catalog.endpoints.get(name).cloned();
+        }
+    }
+    let Some(url) = endpoint else {
+        return json_response(
+            StatusCode::OK,
+            rpc_error(
+                request_id.clone(),
+                -32601,
+                format!("unknown or unsupported tool: {name}"),
+                Some(json!({"tool": name})),
+                Some("not_found"),
+            ),
+        );
+    };
+    match post_external_mcp(&app.http, &url, request).await {
+        Ok(value) => {
+            let mut response = json_response(StatusCode::OK, value);
+            response.headers_mut().insert(
+                HeaderName::from_static("x-loam-gateway"),
+                HeaderValue::from_static("external"),
+            );
+            response
+        }
+        Err(error) => {
+            warn!(%error, tool = name, upstream = %url, "external MCP call failed");
+            json_response(
+                StatusCode::BAD_GATEWAY,
+                rpc_error(
+                    request_id.clone(),
+                    -32011,
+                    format!("external MCP upstream unavailable: {error}"),
+                    Some(json!({
+                        "kind": "dependency_unavailable",
+                        "retryable": true,
+                        "tool": name,
+                        "upstream": url
+                    })),
+                    Some("dependency_unavailable"),
+                ),
+            )
+        }
+    }
 }
 
 async fn proxy(
