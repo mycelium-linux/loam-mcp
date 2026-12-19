@@ -145,6 +145,10 @@ The `loam` family exposes direct, dispatch-free access to live Soil images held
 by `loamd`:
 
 - `loam_images_list` — list live images and their roots/principal context.
+- `loam_image_plan` — validate and plan a Spore manifest before starting it.
+- `loam_image_start` — create and start a new live image from a Spore manifest
+  path, with an optional new image id and host execution context.
+- `loam_image_stop` — stop and remove one live image by id.
 - `loam_image_attach` — attach to (inspect) one live image and return its view,
   runtime status, loaded sources, and available REPL/codemode helpers. Attachment
   is stateless because the image keeps running in `loamd`.
@@ -157,7 +161,12 @@ by `loamd`:
   `codemode/read-file`, `codemode/write-file`, `codemode/exec`, `codemode/reload`,
   `codemode/list-artifacts`, and `codemode/done`.
 
-All five tools authorize against the caller's OAuth scopes and approved consent:
+Image lifecycle tools use the existing loamd control protocol
+(`image-plan`, `image-start`, `image-stop`). `LOAM_GATEWAY_SPORE_ROOTS`
+(colon-separated absolute paths on the gateway host) can restrict which Spore
+manifest directories `loam_image_plan` and `loam_image_start` may read.
+
+All image tools authorize against the caller's OAuth scopes and approved consent:
 attach/list/read are read operations, while edit/eval require write consent.
 Paths are relative to the image workspace and refuse parent traversal. These
 calls go straight to the image through `loamd`; no agent dispatch is needed.
