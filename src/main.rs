@@ -236,10 +236,14 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             .status(StatusCode::ACCEPTED)
             .body(axum::body::Body::empty())
             .unwrap(),
-        "ping" => json_response(StatusCode::OK, json!({"jsonrpc":"2.0","id":request_id,"result":{}})),
+        "ping" => json_response(
+            StatusCode::OK,
+            json!({"jsonrpc":"2.0","id":request_id,"result":{}}),
+        ),
         "tools/list" => local_tools_list(&app, &headers, &request_id),
         "resources/list" => local_resources_list(&headers, &request_id),
         "tools/call" => match tool {
+            Some("auth_whoami") => native_whoami(&headers, &request_id),
             Some(name)
                 if app.cfg.native == NativeMode::Directors && directors::is_native_read(name) =>
             {
@@ -263,12 +267,24 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             ),
             None => json_response(
                 StatusCode::OK,
-                rpc_error(request_id.clone(), -32602, "tools/call requires params.name", None, Some("invalid")),
+                rpc_error(
+                    request_id.clone(),
+                    -32602,
+                    "tools/call requires params.name",
+                    None,
+                    Some("invalid"),
+                ),
             ),
         },
         _ => json_response(
             StatusCode::OK,
-            rpc_error(request_id.clone(), -32601, format!("unknown method: {method}"), None, Some("not_found")),
+            rpc_error(
+                request_id.clone(),
+                -32601,
+                format!("unknown method: {method}"),
+                None,
+                Some("not_found"),
+            ),
         ),
     };
     drop(permit);
@@ -344,8 +360,12 @@ fn tool_consent(name: &str) -> Option<(&'static str, &'static str, &'static str)
         "vfs_search" => Some(("vfs", "search", "read")),
         "vfs_mkdir" => Some(("vfs", "mkdir", "write")),
         "vfs_write" => Some(("vfs", "write", "write")),
-        "vfs_upload" | "vfs_upload_begin" | "vfs_upload_chunk" | "vfs_upload_status"
-        | "vfs_upload_finalize" | "vfs_upload_abort" => Some(("vfs", "upload", "write")),
+        "vfs_upload"
+        | "vfs_upload_begin"
+        | "vfs_upload_chunk"
+        | "vfs_upload_status"
+        | "vfs_upload_finalize"
+        | "vfs_upload_abort" => Some(("vfs", "upload", "write")),
         "media_recent" => Some(("media", "recent", "read")),
         "media_stage" => Some(("media", "stage", "write")),
         "media_pin" => Some(("media", "pin", "write")),
@@ -379,7 +399,10 @@ fn tool_consent(name: &str) -> Option<(&'static str, &'static str, &'static str)
 
 fn required_scope_for_tool(name: &str) -> &'static str {
     match name {
-        "agents_create" | "agents_create_native" | "agents_send" | "agents_interrupt"
+        "agents_create"
+        | "agents_create_native"
+        | "agents_send"
+        | "agents_interrupt"
         | "tasks_close" => "mcp:write",
         _ => match tool_consent(name) {
             Some((_, _, "write" | "sensitive")) => "mcp:write",
@@ -393,10 +416,7 @@ fn scope_satisfies(available: &str, required: &str) -> bool {
         || (required == "mcp:write"
             && matches!(
                 available,
-                "mcp:dispatch"
-                    | "mcp:interrupt"
-                    | "mcp:tasks:write"
-                    | "mcp:tasks:sensitive"
+                "mcp:dispatch" | "mcp:interrupt" | "mcp:tasks:write" | "mcp:tasks:sensitive"
             ))
 }
 
@@ -472,7 +492,9 @@ fn make_auth_entry(principal: String, tool: &str) -> AuthEntry {
 }
 
 fn local_tool_visible(headers: &HeaderMap, tool: &str) -> bool {
-    !header_str(headers, "x-mycelium-principal").trim().is_empty()
+    !header_str(headers, "x-mycelium-principal")
+        .trim()
+        .is_empty()
         && header_scopes_allow(headers, required_scope_for_tool(tool))
         && header_consent_allows(headers, tool)
 }
@@ -488,8 +510,7 @@ fn resource_metadata_url() -> String {
 }
 
 fn audience_url() -> String {
-    std::env::var("MYCELIUM_MCP_AUDIENCE")
-        .unwrap_or_else(|_| "https://mcp.fpl.dev/mcp".to_string())
+    std::env::var("MYCELIUM_MCP_AUDIENCE").unwrap_or_else(|_| "https://mcp.fpl.dev/mcp".to_string())
 }
 
 async fn oauth_protected_resource() -> Response {
@@ -544,8 +565,8 @@ async fn proxy_oauth_endpoint(
     }
     match request.timeout(Duration::from_secs(15)).send().await {
         Ok(response) => {
-            let status = StatusCode::from_u16(response.status().as_u16())
-                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let status =
+                StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let content_type = response.headers().get("content-type").cloned();
             let bytes = response.bytes().await.unwrap_or_default();
             let mut out = Response::new(axum::body::Body::from(bytes));
@@ -685,16 +706,29 @@ async fn vouch_bearer(app: &Shared, token: &str, scope: &str) -> Result<Value, S
     })
 }
 
+fn token_scope_strings(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
 fn synthetic_identity_headers(
     vouch: &Value,
     client_id: &str,
     scopes: &[String],
+    desktops: &[String],
 ) -> HeaderMap {
     let mut headers = HeaderMap::new();
     let email = vouch.get("email").and_then(Value::as_str).unwrap_or("");
     let subject = vouch.get("subject").and_then(Value::as_str).unwrap_or("");
-    let tenant = std::env::var("MYCELIUM_MCP_DEFAULT_TENANT")
-        .unwrap_or_else(|_| "fpl".to_string());
+    let tenant = std::env::var("MYCELIUM_MCP_DEFAULT_TENANT").unwrap_or_else(|_| "fpl".to_string());
     let audience = audience_url();
     let values = [
         ("x-mycelium-principal", email.to_string()),
@@ -718,6 +752,11 @@ fn synthetic_identity_headers(
             HeaderValue::from_str(&value),
         ) {
             headers.insert(name, value);
+        }
+    }
+    if !desktops.is_empty() {
+        if let Ok(value) = HeaderValue::from_str(&desktops.join(" ")) {
+            headers.insert(HeaderName::from_static("x-mycelium-desktops"), value);
         }
     }
     headers
@@ -744,7 +783,7 @@ async fn authenticate_bearer(
             "unauthorized",
         ));
     };
-    let mut effective_scopes;
+    let effective_scopes;
     let client_id;
     match vouch_bearer(app, token, required_scope).await {
         Ok(vouch) => {
@@ -753,10 +792,20 @@ async fn authenticate_bearer(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            effective_scopes = scope_list(vouch.get("token_scopes"), true);
-            if effective_scopes.is_empty() {
-                effective_scopes = scope_list(vouch.get("scopes"), true);
-            }
+            let raw_token_scopes = token_scope_strings(vouch.get("token_scopes"));
+            effective_scopes = if raw_token_scopes.is_empty() {
+                scope_list(vouch.get("scopes"), true)
+            } else {
+                raw_token_scopes
+                    .iter()
+                    .filter(|scope| scope.starts_with("mcp:"))
+                    .cloned()
+                    .collect()
+            };
+            let desktops = raw_token_scopes
+                .iter()
+                .filter_map(|scope| scope.strip_prefix("desktop:").map(str::to_owned))
+                .collect::<Vec<_>>();
             if !effective_scopes
                 .iter()
                 .any(|scope| scope_satisfies(scope, required_scope))
@@ -769,11 +818,12 @@ async fn authenticate_bearer(
                     "authorization",
                 ));
             }
-            return Ok(synthetic_identity_headers(
+            Ok(synthetic_identity_headers(
                 &vouch,
                 &client_id,
                 &effective_scopes,
-            ));
+                &desktops,
+            ))
         }
         Err(StatusCode::FORBIDDEN) => {
             // First-party chat still presents its existing OIDC access token.
@@ -796,6 +846,7 @@ async fn authenticate_bearer(
                             &vouch,
                             &client_id,
                             &effective_scopes,
+                            &[],
                         ));
                     }
                 }
@@ -826,21 +877,32 @@ async fn authenticate_bearer(
 }
 
 fn identity_gate(headers: &HeaderMap) -> Option<Response> {
-    let principal = header_str(headers, "x-mycelium-principal").trim().to_string();
+    let principal = header_str(headers, "x-mycelium-principal")
+        .trim()
+        .to_string();
     if principal.is_empty() {
         return Some(json_response(
             StatusCode::UNAUTHORIZED,
-            rpc_error(Value::Null, -32001, "authenticated principal is required", None, Some("unauthorized")),
+            rpc_error(
+                Value::Null,
+                -32001,
+                "authenticated principal is required",
+                None,
+                Some("unauthorized"),
+            ),
         ));
     }
     let identities_raw = std::env::var("MYCELIUM_MCP_IDENTITIES").unwrap_or_default();
     let identities: Value = if identities_raw.trim().is_empty() {
         Value::Object(serde_json::Map::new())
     } else {
-        serde_json::from_str(&identities_raw).unwrap_or_else(|_| Value::Object(serde_json::Map::new()))
+        serde_json::from_str(&identities_raw)
+            .unwrap_or_else(|_| Value::Object(serde_json::Map::new()))
     };
     let identities_present = identities.as_object().is_some_and(|m| !m.is_empty());
-    let require_identity = std::env::var("MYCELIUM_MCP_REQUIRE_IDENTITY").map(|v| v == "1").unwrap_or(false);
+    let require_identity = std::env::var("MYCELIUM_MCP_REQUIRE_IDENTITY")
+        .map(|v| v == "1")
+        .unwrap_or(false);
     if !require_identity && !identities_present {
         return None;
     }
@@ -849,36 +911,73 @@ fn identity_gate(headers: &HeaderMap) -> Option<Response> {
     let client = header_str(headers, "x-mycelium-client").trim();
     let audience = header_str(headers, "x-mycelium-audience").trim();
     let tenant = header_str(headers, "x-mycelium-tenant").trim();
-    let expected_audience = std::env::var("MYCELIUM_MCP_AUDIENCE").unwrap_or_else(|_| "https://mcp.fpl.dev/mcp".into());
-    let require_tenant = std::env::var("MYCELIUM_MCP_REQUIRE_TENANT").map(|v| v == "1").unwrap_or(false);
+    let expected_audience =
+        std::env::var("MYCELIUM_MCP_AUDIENCE").unwrap_or_else(|_| "https://mcp.fpl.dev/mcp".into());
+    let require_tenant = std::env::var("MYCELIUM_MCP_REQUIRE_TENANT")
+        .map(|v| v == "1")
+        .unwrap_or(false);
     let mut missing = Vec::new();
-    if issuer.is_empty() || issuer == "local" { missing.push("issuer"); }
-    if subject.is_empty() { missing.push("subject"); }
-    if client.is_empty() { missing.push("client_id"); }
-    if audience != expected_audience { missing.push("audience"); }
-    if require_tenant && tenant.is_empty() { missing.push("tenant"); }
+    if issuer.is_empty() || issuer == "local" {
+        missing.push("issuer");
+    }
+    if subject.is_empty() {
+        missing.push("subject");
+    }
+    if client.is_empty() {
+        missing.push("client_id");
+    }
+    if audience != expected_audience {
+        missing.push("audience");
+    }
+    if require_tenant && tenant.is_empty() {
+        missing.push("tenant");
+    }
     if !missing.is_empty() {
         return Some(json_response(
             StatusCode::UNAUTHORIZED,
-            rpc_error(Value::Null, -32001, "authenticated identity is incomplete", Some(json!({"missing": missing})), Some("unauthorized")),
+            rpc_error(
+                Value::Null,
+                -32001,
+                "authenticated identity is incomplete",
+                Some(json!({"missing": missing})),
+                Some("unauthorized"),
+            ),
         ));
     }
     if let Some(expected) = identities.get(&principal) {
         let exp_issuer = expected.get("issuer").and_then(Value::as_str).unwrap_or("");
-        let exp_subject = expected.get("subject").and_then(Value::as_str).unwrap_or("");
+        let exp_subject = expected
+            .get("subject")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let exp_tenant = expected.get("tenant").and_then(Value::as_str).unwrap_or("");
-        if issuer != exp_issuer || subject != exp_subject || (!exp_tenant.is_empty() && tenant != exp_tenant) {
+        if issuer != exp_issuer
+            || subject != exp_subject
+            || (!exp_tenant.is_empty() && tenant != exp_tenant)
+        {
             return Some(json_response(
                 StatusCode::OK,
-                rpc_error(Value::Null, -32003, "issuer/subject/tenant does not match the configured principal",
-                    Some(json!({"principal": principal, "issuer": issuer, "subject": subject, "tenant": tenant})), Some("authorization")),
+                rpc_error(
+                    Value::Null,
+                    -32003,
+                    "issuer/subject/tenant does not match the configured principal",
+                    Some(
+                        json!({"principal": principal, "issuer": issuer, "subject": subject, "tenant": tenant}),
+                    ),
+                    Some("authorization"),
+                ),
             ));
         }
     } else if identities_present {
         return Some(json_response(
             StatusCode::OK,
-            rpc_error(Value::Null, -32003, "principal has no configured issuer/subject binding",
-                Some(json!({"principal": principal})), Some("authorization")),
+            rpc_error(
+                Value::Null,
+                -32003,
+                "principal has no configured issuer/subject binding",
+                Some(json!({"principal": principal})),
+                Some("authorization"),
+            ),
         ));
     }
     None
@@ -888,20 +987,32 @@ fn authorize_local(headers: &HeaderMap, tool: &str) -> Result<AuthEntry, Respons
     if let Some(resp) = identity_gate(headers) {
         return Err(resp);
     }
-    let principal = header_str(headers, "x-mycelium-principal").trim().to_string();
+    let principal = header_str(headers, "x-mycelium-principal")
+        .trim()
+        .to_string();
     let scope = required_scope_for_tool(tool);
     if !header_scopes_allow(headers, scope) {
         return Err(json_response(
             StatusCode::OK,
-            rpc_error(Value::Null, -32003, "OAuth scope does not cover this operation",
-                Some(json!({"tool": tool, "required_scope": scope})), Some("authorization")),
+            rpc_error(
+                Value::Null,
+                -32003,
+                "OAuth scope does not cover this operation",
+                Some(json!({"tool": tool, "required_scope": scope})),
+                Some("authorization"),
+            ),
         ));
     }
     if !header_consent_allows(headers, tool) {
         return Err(json_response(
             StatusCode::OK,
-            rpc_error(Value::Null, -32003, "operation is not covered by the approved consent",
-                Some(json!({"tool": tool, "principal": principal})), Some("authorization")),
+            rpc_error(
+                Value::Null,
+                -32003,
+                "operation is not covered by the approved consent",
+                Some(json!({"tool": tool, "principal": principal})),
+                Some("authorization"),
+            ),
         ));
     }
     Ok(make_auth_entry(principal, tool))
@@ -909,12 +1020,26 @@ fn authorize_local(headers: &HeaderMap, tool: &str) -> Result<AuthEntry, Respons
 
 fn extra_tool_entries() -> Vec<(&'static str, &'static str, Value)> {
     vec![
-        ("directors_list", "List authorized durable Director lanes with bounded status.",
-         json!({"type":"object","properties":{"desktop":{"type":"string"},"limit":{"type":"integer"},"cursor":{"type":"string"}},"additionalProperties":true})),
-        ("directors_get", "Inspect one durable Director lane.",
-         json!({"type":"object","properties":{"desktop":{"type":"string"},"director_id":{"type":"string"},"sprint":{"type":"string"}},"additionalProperties":true})),
-        ("directors_inspect", "Inspect one Director with detailed lane and model evidence.",
-         json!({"type":"object","properties":{"desktop":{"type":"string"},"director_id":{"type":"string"},"sprint":{"type":"string"}},"additionalProperties":true})),
+        (
+            "auth_whoami",
+            "Return the authenticated principal, scopes, and enabled desktops.",
+            json!({"type":"object","properties":{},"additionalProperties":false}),
+        ),
+        (
+            "directors_list",
+            "List authorized durable Director lanes with bounded status.",
+            json!({"type":"object","properties":{"desktop":{"type":"string"},"limit":{"type":"integer"},"cursor":{"type":"string"}},"additionalProperties":true}),
+        ),
+        (
+            "directors_get",
+            "Inspect one durable Director lane.",
+            json!({"type":"object","properties":{"desktop":{"type":"string"},"director_id":{"type":"string"},"sprint":{"type":"string"}},"additionalProperties":true}),
+        ),
+        (
+            "directors_inspect",
+            "Inspect one Director with detailed lane and model evidence.",
+            json!({"type":"object","properties":{"desktop":{"type":"string"},"director_id":{"type":"string"},"sprint":{"type":"string"}},"additionalProperties":true}),
+        ),
     ]
 }
 
@@ -964,9 +1089,11 @@ fn local_resources_list(headers: &HeaderMap, request_id: &Value) -> Response {
     if let Some(resp) = identity_gate(headers) {
         return resp;
     }
-    json_response(StatusCode::OK, json!({"jsonrpc":"2.0","id":request_id,"result":{"resources":[]}}))
+    json_response(
+        StatusCode::OK,
+        json!({"jsonrpc":"2.0","id":request_id,"result":{"resources":[]}}),
+    )
 }
-
 
 fn is_replay_safe_tool(name: &str) -> bool {
     matches!(
@@ -1076,6 +1203,103 @@ fn wit_context_env() -> Value {
     Value::Object(env)
 }
 
+fn restrict_wit_desktops(env: &mut Value, principal: &str, selected: &[String]) {
+    let Some(raw) = env.get("principals").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(mut principals) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    let Some(entry) = principals.get_mut(principal) else {
+        return;
+    };
+    let allowed: Vec<String> = match entry.get("desktops") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => selected.to_vec(),
+    };
+    let constrained: Vec<String> = selected
+        .iter()
+        .filter(|desktop| allowed.iter().any(|item| item == *desktop))
+        .cloned()
+        .collect();
+    entry["desktops"] = json!(constrained);
+    let default = entry
+        .get("default_desktop")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !constrained.iter().any(|desktop| desktop == default) {
+        entry["default_desktop"] = constrained
+            .first()
+            .map(|desktop| json!(desktop))
+            .unwrap_or(Value::Null);
+    }
+    if let Some(object) = env.as_object_mut() {
+        object.insert("principals".into(), json!(principals.to_string()));
+    }
+}
+
+fn native_whoami(headers: &HeaderMap, request_id: &Value) -> Response {
+    let auth = match authorize_local(headers, "auth_whoami") {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let scopes = header_str(headers, "x-mycelium-scopes")
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let selected_desktops = header_str(headers, "x-mycelium-desktops")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let desktop_restricted = !selected_desktops.is_empty();
+    let desktops = if desktop_restricted {
+        selected_desktops
+    } else {
+        let env = wit_context_env();
+        let mut out = Vec::new();
+        if let Some(raw) = env.get("principals").and_then(Value::as_str) {
+            if let Ok(principals) = serde_json::from_str::<Value>(raw) {
+                if let Some(value) = principals
+                    .get(&auth.principal)
+                    .and_then(|entry| entry.get("desktops"))
+                {
+                    match value {
+                        Value::Array(items) => {
+                            out = items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect();
+                        }
+                        Value::String(value) if value == "*" => out.push("*".into()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        out
+    };
+    tool_value_response(
+        request_id,
+        json!({
+            "authenticated": true,
+            "principal": auth.principal,
+            "email": header_str(headers, "x-mycelium-principal"),
+            "issuer": header_str(headers, "x-mycelium-issuer"),
+            "subject": header_str(headers, "x-mycelium-subject"),
+            "client_id": header_str(headers, "x-mycelium-client"),
+            "audience": header_str(headers, "x-mycelium-audience"),
+            "tenant": header_str(headers, "x-mycelium-tenant"),
+            "scopes": scopes,
+            "desktops": desktops,
+            "desktop_restricted": desktop_restricted,
+        }),
+    )
+}
+
 fn wit_context(headers: &HeaderMap, auth: &AuthEntry, request_id: &Value) -> Value {
     let header = |name: &str| {
         headers
@@ -1084,6 +1308,14 @@ fn wit_context(headers: &HeaderMap, auth: &AuthEntry, request_id: &Value) -> Val
             .unwrap_or("")
             .to_string()
     };
+    let selected_desktops = header("x-mycelium-desktops")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let mut env = wit_context_env();
+    if !selected_desktops.is_empty() {
+        restrict_wit_desktops(&mut env, &auth.principal, &selected_desktops);
+    }
     json!({
         "principal": auth.principal,
         "request_id": request_id,
@@ -1100,7 +1332,7 @@ fn wit_context(headers: &HeaderMap, auth: &AuthEntry, request_id: &Value) -> Val
             "acting_for": header("x-mycelium-acting-for"),
             "has_delegation": !header("x-mycelium-delegation").is_empty(),
         },
-        "env": wit_context_env(),
+        "env": env,
     })
 }
 
@@ -1223,7 +1455,11 @@ async fn native_loam(
             Err(error) => loam_error_response(request_id, name, error),
         },
         "loam_image_eval" => {
-            let source = args.get("source").and_then(Value::as_str).unwrap_or("").trim();
+            let source = args
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             if source.is_empty() || source.len() > 32 * 1024 {
                 return json_response(
                     StatusCode::OK,
