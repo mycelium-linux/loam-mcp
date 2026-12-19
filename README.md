@@ -160,6 +160,39 @@ python3 tests/wit_parity.py      # WIT catalog + per-tool parity vs connector
 python3 bench/wit_bench.py       # p50/p95 per migrated tool (cold + warm)
 ```
 
+## Automatic installed-Spore WIT projection
+
+Every installed Spore component embeds its exported WIT. With
+`LOAM_GATEWAY_INSTALLED_WIT=1` (default), the gateway scans
+`LOAM_GATEWAY_INSTALLED_SPORE_ROOTS` (default `~/.local/share/fungos/spores`),
+decodes each component's exported interfaces, and projects their functions as
+MCP tools without a parallel manifest or per-tool adapter. The catalog is
+rescanned live (`LOAM_GATEWAY_INSTALLED_WIT_CACHE_MS`, default 2000 ms), so
+installing or updating a Spore does not restart the gateway or `loamd`.
+
+Calls go through `LOAM_GATEWAY_PROVIDER_CALL_BIN` (default
+`~/.local/bin/loam-provider-call`), which instantiates the provider with the
+same host grants Loam uses (WASI p2, `soil:records`, `soil:vfs`, `soil:time`,
+and `loam:plugin/ipc` when the manifest declares a sidecar) and invokes the
+selected exported function. Sidecar IPC stays behind the WIT export; the
+projector never names or calls a sidecar directly. Tool names follow
+`<interface>_<function>` (with a leading interface prefix collapsed once), so
+`marbles:tasks/tasks@0.1.0` exports `tasks_list`, `tasks_get`, ..., and
+`mycelium:projects/projects@0.1.0` exports `projects_list_projects`, etc.
+
+Installed providers live alongside Projects in the same root and lifecycle:
+
+```text
+dev.fungos.marbles           marbles:tasks/tasks@0.1.0
+dev.mycelium.projects        mycelium:projects/projects@0.1.0
+dev.fungos.vfs-provider      vfs:vfs/vfs@0.1.0
+dev.fungos.loam-ipc-provider loam:ipc/loam@0.1.0
+```
+
+`tasks_*` now comes from the installed Marbles Spore; the hand-written tasks
+family is disabled (`LOAM_GATEWAY_WIT_FAMILIES` omits `tasks`) and remains only
+as a rollback path.
+
 ## Live image REPL and codemode over MCP
 
 The `loam` family exposes direct, dispatch-free access to live Soil images held
