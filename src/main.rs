@@ -324,6 +324,9 @@ fn loam_native_tool(name: &str) -> bool {
             | "loam_image_read"
             | "loam_image_edit"
             | "loam_image_eval"
+            | "loam_image_plan"
+            | "loam_image_start"
+            | "loam_image_stop"
     )
 }
 
@@ -398,9 +401,13 @@ fn tool_consent(name: &str) -> Option<(&'static str, &'static str, &'static str)
         "journals_edit" => Some(("journals", "edit", "write")),
         "journals_run" => Some(("journals", "run", "write")),
         "journals_cancel" => Some(("journals", "cancel", "write")),
-        "loam_images_list" | "loam_image_attach" => Some(("vfs", "list", "read")),
+        "loam_images_list" | "loam_image_attach" | "loam_image_plan" => {
+            Some(("vfs", "list", "read"))
+        }
         "loam_image_read" => Some(("vfs", "read", "read")),
-        "loam_image_edit" | "loam_image_eval" => Some(("vfs", "write", "write")),
+        "loam_image_edit" | "loam_image_eval" | "loam_image_start" | "loam_image_stop" => {
+            Some(("vfs", "write", "write"))
+        }
         _ => None,
     }
 }
@@ -1126,6 +1133,7 @@ fn is_replay_safe_tool(name: &str) -> bool {
             | "loam_images_list"
             | "loam_image_attach"
             | "loam_image_read"
+            | "loam_image_plan"
             | "vfs_list"
             | "vfs_stat"
             | "vfs_read"
@@ -1452,6 +1460,91 @@ fn validate_loam_image_path(path: &str) -> Result<(), &'static str> {
     }
     Ok(())
 }
+fn validate_loam_spore_path(path: &str) -> Result<(), String> {
+    if path.trim().is_empty() || path.len() > 1024 {
+        return Err("spore path must be 1..1024 bytes".into());
+    }
+    if !path.starts_with('/')
+        || path.contains('\0')
+        || path.contains('\n')
+        || path.contains('\r')
+        || path.split('/').any(|segment| segment == "..")
+    {
+        return Err(
+            "spore path must be an absolute path without '..' or control characters".into(),
+        );
+    }
+    if let Ok(roots) = std::env::var("LOAM_GATEWAY_SPORE_ROOTS") {
+        let allowed: Vec<&str> = roots
+            .split(':')
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+            .collect();
+        if !allowed.is_empty()
+            && !allowed.iter().any(|root| {
+                let root = root.trim_end_matches('/');
+                path == root || path.starts_with(&format!("{root}/"))
+            })
+        {
+            return Err(format!(
+                "spore path is outside LOAM_GATEWAY_SPORE_ROOTS ({})",
+                allowed.join(":")
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_loam_image_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name.len() > 80 {
+        return Err("image id must be 1..80 bytes");
+    }
+    if !name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+    {
+        return Err("image id may only contain ASCII letters, digits, '.', '_' or '-'");
+    }
+    Ok(())
+}
+
+fn default_loam_image_id(spore: &str) -> String {
+    let base = std::path::Path::new(spore)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("image");
+    let mut id: String = base
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while id.starts_with('-') || id.starts_with('.') {
+        id.remove(0);
+    }
+    if id.is_empty() {
+        id.push_str("image");
+    }
+    id.truncate(80);
+    id
+}
+
+fn validate_loam_context(context: &str) -> Result<(), &'static str> {
+    if context.trim().is_empty() || context.len() > 120 {
+        return Err("context must be 1..120 bytes");
+    }
+    if !context
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | ':'))
+    {
+        return Err("context may only contain ASCII letters, digits, '.', '_', '-' or ':'");
+    }
+    Ok(())
+}
 
 fn parse_soil_encoded_json(text: &str) -> Result<Value, String> {
     let trimmed = text.trim();
@@ -1724,6 +1817,95 @@ async fn native_loam(
                         "image": image,
                         "actor": auth.principal,
                         "result": result,
+                    }),
+                ),
+                Err(error) => loam_error_response(request_id, name, error),
+            }
+        }
+        "loam_image_plan" => {
+            let spore = args
+                .get("spore")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if let Err(message) = validate_loam_spore_path(spore) {
+                return loam_invalid_params(request_id, name, &message);
+            }
+            match app.loam.plan_image(spore).await {
+                Ok(plan) => tool_value_response(
+                    request_id,
+                    json!({
+                        "provider": "loam",
+                        "origin": "agora-one",
+                        "spore": spore,
+                        "plan": plan,
+                    }),
+                ),
+                Err(error) => loam_error_response(request_id, name, error),
+            }
+        }
+        "loam_image_start" => {
+            let spore = args
+                .get("spore")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if let Err(message) = validate_loam_spore_path(spore) {
+                return loam_invalid_params(request_id, name, &message);
+            }
+            let provided = args
+                .get("image")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let image = provided
+                .map(str::to_owned)
+                .unwrap_or_else(|| default_loam_image_id(spore));
+            if let Err(message) = validate_loam_image_name(&image) {
+                return loam_invalid_params(request_id, name, message);
+            }
+            let context = args
+                .get("context")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            if let Some(context) = context {
+                if let Err(message) = validate_loam_context(context) {
+                    return loam_invalid_params(request_id, name, message);
+                }
+            }
+            match app.loam.start_image(&image, spore, context).await {
+                Ok(started) => tool_value_response(
+                    request_id,
+                    json!({
+                        "provider": "loam",
+                        "origin": "agora-one",
+                        "image": image,
+                        "spore": spore,
+                        "started": true,
+                        "result": started,
+                    }),
+                ),
+                Err(error) => loam_error_response(request_id, name, error),
+            }
+        }
+        "loam_image_stop" => {
+            let image = match loam_image_id(&args, app.loam.image()) {
+                Ok(image) => image,
+                Err(message) => return loam_invalid_params(request_id, name, message),
+            };
+            if let Err(message) = validate_loam_image_name(image) {
+                return loam_invalid_params(request_id, name, message);
+            }
+            match app.loam.stop_image(image).await {
+                Ok(stopped) => tool_value_response(
+                    request_id,
+                    json!({
+                        "provider": "loam",
+                        "origin": "agora-one",
+                        "image": image,
+                        "stopped": true,
+                        "result": stopped,
                     }),
                 ),
                 Err(error) => loam_error_response(request_id, name, error),

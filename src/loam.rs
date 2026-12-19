@@ -147,6 +147,48 @@ impl LoamClient {
             .map_err(|error| LoamError::Shape(format!("invalid JSON response: {error}")))
     }
 
+    async fn request_data(&self, request: &Value) -> Result<Value, LoamError> {
+        let response = tokio::time::timeout(self.timeout, self.request(request))
+            .await
+            .map_err(|_| LoamError::Timeout)??;
+        if !response.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(LoamError::Remote(
+                response
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("loamd returned an error")
+                    .to_string(),
+            ));
+        }
+        Ok(response.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Validate and plan a Spore manifest without starting an image.
+    pub async fn plan_image(&self, spore: &str) -> Result<Value, LoamError> {
+        self.request_data(&json!({"op": "image-plan", "spore": spore}))
+            .await
+    }
+
+    /// Create and start a new live image from a Spore manifest path.
+    pub async fn start_image(
+        &self,
+        id: &str,
+        spore: &str,
+        context: Option<&str>,
+    ) -> Result<Value, LoamError> {
+        let mut request = json!({"op": "image-start", "id": id, "spore": spore});
+        if let Some(context) = context {
+            request["context"] = json!(context);
+        }
+        self.request_data(&request).await
+    }
+
+    /// Stop and remove one live image owned by this loamd supervisor.
+    pub async fn stop_image(&self, id: &str) -> Result<Value, LoamError> {
+        self.request_data(&json!({"op": "image-stop", "id": id}))
+            .await
+    }
+
     /// List every image record owned by the loamd supervisor.
     pub async fn list_images(&self) -> Result<Value, LoamError> {
         let response =

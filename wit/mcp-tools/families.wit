@@ -306,6 +306,56 @@ interface loam {
   /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"include_stopped":{"type":"boolean","description":"Include images that are not currently live."}}}
   images-list: func(args: loam-images-list-args) -> result<json-string, tool-error>;
 
+  record loam-image-plan-args {
+    spore: string,
+  }
+  /// Validate and plan a Spore manifest before creating a live image. Returns the resolved package path, spore id and version, grants, imports, and refused capabilities; starts nothing.
+  /// @mcp.tool loam_image_plan
+  /// @mcp.family loam
+  /// @mcp.interface loam
+  /// @mcp.function image-plan
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"list","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"spore":{"type":"string","minLength":1,"maxLength":1024,"description":"Absolute path to a Spore directory containing spore.toml."}},"required":["spore"]}
+  image-plan: func(args: loam-image-plan-args) -> result<json-string, tool-error>;
+
+  record loam-image-start-args {
+    spore: string,
+    image: option<string>,
+    context: option<string>,
+  }
+  /// Create and start a new live Loam/Soil image from a Spore manifest path. Returns the new image id, view and start response. The image stays live in loamd until stopped; use loam_image_attach, loam_image_read, loam_image_edit and loam_image_eval on the returned image id.
+  /// @mcp.tool loam_image_start
+  /// @mcp.family loam
+  /// @mcp.interface loam
+  /// @mcp.function image-start
+  /// @mcp.effect write
+  /// @mcp.scope mcp:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"vfs","operation":"write","access":"write"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"spore":{"type":"string","minLength":1,"maxLength":1024,"description":"Absolute path to a Spore directory containing spore.toml."},"image":{"type":"string","minLength":1,"maxLength":80,"description":"New live image id; defaults to a sanitized basename of the Spore directory."},"context":{"type":"string","minLength":1,"maxLength":120,"description":"Optional host-owned execution context id."}},"required":["spore"]}
+  image-start: func(args: loam-image-start-args) -> result<json-string, tool-error>;
+
+  record loam-image-stop-args {
+    image: option<string>,
+  }
+  /// Stop and remove one live Loam/Soil image by id. The image process is stopped and its runtime resources are released; records and VFS files are not deleted.
+  /// @mcp.tool loam_image_stop
+  /// @mcp.family loam
+  /// @mcp.interface loam
+  /// @mcp.function image-stop
+  /// @mcp.effect write
+  /// @mcp.scope mcp:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"vfs","operation":"write","access":"write"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"image":{"type":"string","minLength":1,"maxLength":80,"description":"Live image id to stop; defaults to the gateway image."}}}
+  image-stop: func(args: loam-image-stop-args) -> result<json-string, tool-error>;
+
   record loam-image-attach-args {
     image: option<string>,
   }
