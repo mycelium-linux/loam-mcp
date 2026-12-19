@@ -73,6 +73,27 @@ use the full concurrency budget; data tools are bounded to `max - reserve`, so
 data work cannot starve the reserved control plane. Saturation returns a typed
 `429` busy error instead of queueing without bound.
 
+### External MCP providers (Unibus)
+
+The gateway can merge external MCP catalogs (for example the `unibus-mcp`
+bridge that fronts Blender, Ghidra and SolidCraft) into its own `tools/list` and
+route their calls by tool name. Configure a declarative `.soil` config image
+directory with `LOAM_GATEWAY_CONFIG_IMAGE_DIR`:
+
+```soil
+(mcp-config
+  (:id "studio-unibus")
+  (:title "Unibus MCP")
+  (:transport "http")
+  (:url "http://unibus.myc:18791/mcp"))
+```
+
+The gateway reads `:url` from `*.soil` files without evaluating code, caches
+the merged catalog for `LOAM_GATEWAY_EXTERNAL_MCP_CACHE_MS` (default 15000),
+and forwards matching `tools/call` requests to that upstream. Direct URLs can
+also be supplied with `LOAM_GATEWAY_EXTERNAL_MCP_URLS`. External tool names
+containing `__` require `mcp:write` on the caller's token.
+
 ### Local key authentication
 
 For first-party clients on trusted Mycelium hosts (for example `mcp.myc` and
