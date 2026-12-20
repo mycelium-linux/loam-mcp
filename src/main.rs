@@ -1,6 +1,7 @@
 mod config;
 mod directors;
 mod loam;
+mod peers;
 mod spores;
 mod wit;
 
@@ -73,6 +74,7 @@ struct App {
     wit_cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
     external_catalog: Arc<Mutex<ExternalCatalog>>,
     installed: Arc<Mutex<spores::InstalledCatalog>>,
+    peers: Arc<peers::PeerRegistry>,
 }
 
 type Shared = Arc<App>;
@@ -142,6 +144,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         spores::InstalledCatalog::default()
     };
+    let peer_registry = Arc::new(peers::PeerRegistry::new());
     let app = Arc::new(App {
         loam: LoamClient::new(cfg.socket.clone(), cfg.image.clone(), cfg.eval_timeout),
         director_cache: DirectorCache::new(cfg.director_cache),
@@ -158,7 +161,20 @@ async fn main() -> anyhow::Result<()> {
         wit_cache: Arc::new(Mutex::new(HashMap::new())),
         external_catalog: Arc::new(Mutex::new(ExternalCatalog::default())),
         installed: Arc::new(Mutex::new(installed_catalog)),
+        peers: peer_registry,
     });
+    app.peers.refresh(&app.http, &app.cfg).await;
+    {
+        let peer_cfg = app.cfg.clone();
+        let peer_http = app.http.clone();
+        let peer_registry = app.peers.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(peer_cfg.peer_refresh).await;
+                peer_registry.refresh(&peer_http, &peer_cfg).await;
+            }
+        });
+    }
 
     if std::env::var("MYCELIUM_MCP_LOCAL_TOKEN")
         .map(|value| !value.trim().is_empty())
@@ -244,10 +260,21 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
     } else {
         "mcp:read"
     };
-    let headers = match authenticate_bearer(&app, &headers, &request_id, required_scope).await {
+    let incoming_headers = headers.clone();
+    let mut headers = match authenticate_bearer(&app, &headers, &request_id, required_scope).await {
         Ok(headers) => headers,
         Err(response) => return response,
     };
+    // Preserve the caller's bearer and internal federation markers for later
+    // peer forwarding; local handlers keep using the synthesized identity headers.
+    if let Some(value) = incoming_headers.get("authorization") {
+        headers.insert(HeaderName::from_static("authorization"), value.clone());
+    }
+    for name in ["x-loam-local-catalog", "x-loam-federation-hop"] {
+        if let Some(value) = incoming_headers.get(name) {
+            headers.insert(HeaderName::from_static(name), value.clone());
+        }
+    }
     let control = tool.map(is_control_tool).unwrap_or(false);
 
     let permit = match acquire(app.clone(), control).await {
@@ -286,7 +313,7 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             {
                 native_director(&app, &headers, &request, &request_id, name).await
             }
-            Some(name) if loam_native_tool(name) => {
+            Some(name) if app.cfg.loam_image_enabled && loam_native_tool(name) => {
                 native_loam(&app, &headers, &request, &request_id, name).await
             }
             Some(name) if wit_native_enabled(&app, name) => {
@@ -295,6 +322,12 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             Some(name) => {
                 if let Some(response) =
                     dynamic_tool_call(&app, &headers, &request, &request_id, name).await
+                {
+                    response
+                } else if local_external_tool_available(&app, name).await {
+                    external_tool_call(&app, &headers, &request, &request_id, name).await
+                } else if let Some(response) =
+                    peer_tool_call(&app, &headers, &request_id, name, &body).await
                 {
                     response
                 } else {
@@ -581,9 +614,7 @@ fn header_consent_allows(headers: &HeaderMap, tool: &str) -> bool {
                 consent_operation_allow(&consent, resource, &[operation])
             }
             None => {
-                let (resource, operation) = tool
-                    .split_once('_')
-                    .unwrap_or((tool, "call"));
+                let (resource, operation) = tool.split_once('_').unwrap_or((tool, "call"));
                 consent_operation_allow(&consent, resource, &[operation, "*"])
                     || !consent_has_resource(&consent, resource)
             }
@@ -595,9 +626,9 @@ fn consent_has_resource(consent: &Value, resource: &str) -> bool {
     consent
         .as_array()
         .map(|entries| {
-            entries.iter().any(|entry| {
-                entry.get("resource").and_then(Value::as_str) == Some(resource)
-            })
+            entries
+                .iter()
+                .any(|entry| entry.get("resource").and_then(Value::as_str) == Some(resource))
         })
         .unwrap_or(false)
 }
@@ -1350,7 +1381,8 @@ fn normalize_provider_result(value: Value) -> Value {
     if let Some(object) = value.as_object() {
         if object.len() == 1 {
             if let Some(Value::String(text)) = object.get("ok") {
-                return serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.clone()));
+                return serde_json::from_str::<Value>(text)
+                    .unwrap_or_else(|_| Value::String(text.clone()));
             }
         }
     }
@@ -1421,7 +1453,9 @@ async fn dynamic_tool_call(
     if name.starts_with("tasks_") {
         let principal = header_str(headers, "x-mycelium-principal").trim();
         if !principal.is_empty() {
-            command.arg("--env").arg(format!("TASK_PRINCIPAL={principal}"));
+            command
+                .arg("--env")
+                .arg(format!("TASK_PRINCIPAL={principal}"));
         }
         if let Some(allowed) = task_project_scope(principal) {
             command
@@ -1574,10 +1608,105 @@ async fn local_tools_list(app: &Shared, headers: &HeaderMap, request_id: &Value)
             }
         }
     }
+    if header_str(headers, "x-loam-local-catalog") != "1" {
+        for tool in app.peers.tools().await {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if seen.insert(name.to_string()) {
+                tools.push(tool);
+            }
+        }
+    }
     json_response(
         StatusCode::OK,
         json!({"jsonrpc":"2.0","id":request_id,"result":{"tools": tools}}),
     )
+}
+
+async fn local_external_tool_available(app: &Shared, name: &str) -> bool {
+    fetch_external_catalog(app, false)
+        .await
+        .map(|catalog| catalog.endpoints.contains_key(name))
+        .unwrap_or(false)
+}
+
+async fn peer_tool_call(
+    app: &Shared,
+    headers: &HeaderMap,
+    request_id: &Value,
+    name: &str,
+    body: &Bytes,
+) -> Option<Response> {
+    if header_str(headers, "x-loam-federation-hop") == "1" {
+        return None;
+    }
+    let owners = app.peers.owners(name).await;
+    if owners.is_empty() {
+        return None;
+    }
+    let mut last_error = None;
+    for url in owners {
+        let mut builder = app
+            .http
+            .post(format!("{}/mcp", url.trim_end_matches('/')))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("x-loam-federation-hop", "1")
+            .body(body.clone());
+        builder = forward_headers(builder, headers);
+        match builder.send().await {
+            Ok(response) => {
+                let status = response.status();
+                let content_type = response.headers().get("content-type").cloned();
+                let retry_after = response.headers().get("retry-after").cloned();
+                let bytes = match response.bytes().await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        last_error = Some(error.to_string());
+                        continue;
+                    }
+                };
+                let mut out = Response::new(axum::body::Body::from(bytes));
+                *out.status_mut() =
+                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+                if let Some(value) = content_type {
+                    out.headers_mut()
+                        .insert(HeaderName::from_static("content-type"), value);
+                }
+                if let Some(value) = retry_after {
+                    out.headers_mut()
+                        .insert(HeaderName::from_static("retry-after"), value);
+                }
+                if let Ok(value) = HeaderValue::from_str(&url) {
+                    out.headers_mut()
+                        .insert(HeaderName::from_static("x-loam-peer"), value);
+                }
+                return Some(out);
+            }
+            Err(error) => {
+                last_error = Some(error.to_string());
+                continue;
+            }
+        }
+    }
+    app.metrics.upstream_errors.fetch_add(1, Ordering::Relaxed);
+    Some(json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        rpc_error(
+            request_id.clone(),
+            -32011,
+            format!("tool `{name}` is only hosted by unreachable Loam peer(s)"),
+            Some(json!({
+                "tool": name,
+                "dependency": "peer",
+                "kind": "dependency_unavailable",
+                "retryable": true,
+                "error": last_error,
+            })),
+            Some("dependency_unavailable"),
+        ),
+    ))
 }
 
 fn local_initialize(request_id: &Value) -> Response {
@@ -3081,6 +3210,11 @@ async fn health(State(app): State<Shared>) -> Response {
             })
         })
         .collect::<Vec<_>>();
+    let peers = app.peers.status().await;
+    let installed = app.installed.lock().await;
+    let spores = installed.packages.clone();
+    let installed_tools = installed.tools.len();
+    drop(installed);
     json_response(
         StatusCode::OK,
         json!({
@@ -3099,6 +3233,10 @@ async fn health(State(app): State<Shared>) -> Response {
                 "catalog": app.cfg.wit_catalog,
             },
             "image": app.cfg.image,
+            "loam_image_enabled": app.cfg.loam_image_enabled,
+            "spores": spores,
+            "installed_tools": installed_tools,
+            "peers": peers,
             "socket": app.cfg.socket,
             "capacity": {
                 "control_limit": app.cfg.max_concurrency,

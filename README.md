@@ -230,3 +230,47 @@ write gates), agents/providers/journals families (signed delegation and fleet
 state), and vfs transfer/media tools. The Soil image is still hosted through
 loamd's external source-image runtime rather than the compiled in-process WASM
 image.
+
+## Federated spore routing and Mycelium anycast
+
+Every gateway can expose the union of the Spore catalogs advertised by other
+MCP gateways and forward a `tools/call` to a peer that actually hosts the
+requested Spore. Discovery reads fresh `kind: mcp` application leases from
+`mycelium services --json`; static peers are supported for bootstrapping and
+tests.
+
+```text
+LOAM_GATEWAY_SERVICE_DISCOVERY=1
+LOAM_GATEWAY_DISCOVERY_BIN=/home/ajmwagar/.mycelium/bin/mycelium
+LOAM_GATEWAY_NODE_ID=<this node id>
+LOAM_GATEWAY_ADVERTISE_URL=http://<mesh-ip>:18805
+LOAM_GATEWAY_PEER_URLS=http://peer-a:18805,http://peer-b:18805
+LOAM_GATEWAY_PEER_REFRESH_MS=10000
+LOAM_GATEWAY_PEER_TOKEN=<fallback: MYCELIUM_MCP_LOCAL_TOKEN>
+# Set to 0 on a connector that has no local live Loam image and should forward
+# image tools to a peer that does.
+LOAM_GATEWAY_LOAM_IMAGE=1
+```
+
+Each peer fetch uses `tools/list` with the internal
+`x-loam-local-catalog: 1` marker so the response is that peer's local catalog,
+not a recursive catalog union. `tools/call` forwards the original request and
+caller bearer to a healthy owner peer; a forwarded request carries
+`x-loam-federation-hop: 1` and is never forwarded again, so a missing or
+unreachable owner fails closed instead of looping.
+
+The gateway's own lease comes from the Spore manifest `[anycast]` table in
+`deploy/spore.toml` (`name = "mcp"`, `kind = "mcp"`) and is renewed with the
+existing Loam/Mycelium lease publisher:
+
+```sh
+MYCELIUM_LEASE_NODE_ID=<node-id> \
+MYCELIUM_LEASE_ENDPOINT=http://<mesh-ip>:18805 \
+MYCELIUM_LEASE_NODE_NAME=<host> \
+scripts/publish-mcp-lease.sh
+```
+
+Palisade's `mycelium_service_discovery` + `mcp_failover` features can then point
+`mcp.myc` at the local gateway first and fail over to a healthy, protocol-
+compatible `mcp` lease on another node while preserving the caller's
+`Authorization` header.
