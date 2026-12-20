@@ -27,6 +27,7 @@ const HEALTH_TIMEOUT_MS = Number(process.env.MCP_FAILOVER_HEALTH_TIMEOUT_MS || 1
 const MAX_BODY = Number(process.env.MCP_FAILOVER_MAX_BODY || 16 * 1024 * 1024);
 const FAIL_THRESHOLD = Number(process.env.MCP_FAILOVER_FAIL_THRESHOLD || 3);
 const PROMOTE_THRESHOLD = Number(process.env.MCP_FAILOVER_PROMOTE_THRESHOLD || 2);
+const REQUIRED_PROTOCOL = process.env.MCP_FAILOVER_REQUIRED_PROTOCOL || "2024-11-05";
 const OAUTH_STATE_PATHS = new Set(["/authorize", "/oauth/callback", "/consent", "/token", "/register", "/revoke"]);
 
 function parseOrigin(value, name) {
@@ -40,6 +41,15 @@ function parseOrigin(value, name) {
 const health = new Map();
 function isStateful(pathname) {
   return pathname === "/mcp" || OAUTH_STATE_PATHS.has(pathname);
+}
+
+function compatibilityOf(body) {
+  const nested = body?.compat || body?.backend?.compat || null;
+  const protocol = nested?.protocol || (typeof body?.protocol === "string" ? body.protocol : null);
+  const version = nested?.version || (typeof body?.version === "string" ? body.version : null);
+  const catalogSignature = nested?.catalog_signature || body?.catalog_signature || null;
+  if (!protocol && !version && !catalogSignature) return null;
+  return { protocol: protocol || null, version: version || null, catalog_signature: catalogSignature || null };
 }
 
 function mark(origin, ok, detail = null, statefulReady = undefined, compat = undefined) {
@@ -77,7 +87,7 @@ async function probe(origin) {
     try { body = JSON.parse(text); } catch {}
     const ok = response.ok && body.ok === true && body.ready !== false;
     const statefulReady = body.stateful_ready === false ? false : body.stateful_ready === true ? true : undefined;
-    const compat = body.compat || body.backend?.compat || null;
+    const compat = compatibilityOf(body);
     mark(origin, ok, ok ? null : `${response.status} ${text.slice(0, 120)}`, statefulReady, compat);
   } catch (error) {
     mark(origin, false, String(error?.message || error).slice(0, 160));
@@ -99,14 +109,19 @@ function compatible(origin) {
   if (origin === PRIMARY) return true;
   const a = health.get(PRIMARY.name)?.compat;
   const b = health.get(origin.name)?.compat;
-  // Fixtures/tests may not advertise compat. Production origins do; when both
-  // are present require an exact catalog/protocol/version match so a stale
-  // standby (old consent revision/tools) can never receive live MCP traffic.
+  // Fixtures/tests may not advertise compat at all. When both origins advertise
+  // a field, require it to match so a stale standby (old consent revision/tools)
+  // cannot receive live MCP traffic. A mixed deployment where the primary
+  // advertises only its top-level protocol (the Rust loam-mcp gateway) still
+  // fails over on protocol compatibility when no catalog signature is known.
   if (!a && !b) return true;
-  if (!a || !b) return false;
-  return a.catalog_signature === b.catalog_signature
-    && a.protocol === b.protocol
-    && a.version === b.version;
+  if (!a) return Boolean(b?.protocol && b.protocol === REQUIRED_PROTOCOL);
+  if (!b) return false;
+  if (!a.protocol || !b.protocol || a.protocol !== b.protocol) return false;
+  if (a.version && b.version && a.version !== b.version) return false;
+  if (a.catalog_signature && b.catalog_signature
+      && a.catalog_signature !== b.catalog_signature) return false;
+  return true;
 }
 
 function summarise(origin) {
