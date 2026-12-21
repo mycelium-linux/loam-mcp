@@ -270,7 +270,7 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
     if let Some(value) = incoming_headers.get("authorization") {
         headers.insert(HeaderName::from_static("authorization"), value.clone());
     }
-    for name in ["x-loam-local-catalog", "x-loam-federation-hop"] {
+    for name in ["x-loam-local-catalog", "x-loam-federation-hop", "x-request-id"] {
         if let Some(value) = incoming_headers.get(name) {
             headers.insert(HeaderName::from_static(name), value.clone());
         }
@@ -319,6 +319,9 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             Some(name) if wit_native_enabled(&app, name) => {
                 native_wit(&app, &headers, &request, &request_id, name).await
             }
+            Some(name) if is_upstream_tool(name) => {
+                upstream_tool_call(&app, &headers, &body, control, &request_id, name).await
+            }
             Some(name) => {
                 if let Some(response) =
                     dynamic_tool_call(&app, &headers, &request, &request_id, name).await
@@ -357,7 +360,7 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
         ),
     };
     drop(permit);
-    response
+    enrich_error_response(response, &headers, method, tool, &request_id).await
 }
 
 async fn acquire(
@@ -380,6 +383,68 @@ fn wit_native_enabled(app: &App, name: &str) -> bool {
         return false;
     };
     app.wit_families.contains(&tool.family) && wit::soil_supports(name)
+}
+
+/// Tools implemented by the Node backend behind the gateway
+/// (`LOAM_GATEWAY_UPSTREAM`). These must proxy verbatim; routing them to the
+/// external/peer catalog made them "unknown or unsupported tool" after the
+/// federation cutover even though the backend implements them.
+fn is_upstream_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "directors_assign"
+            | "directors_pause"
+            | "directors_resume"
+            | "directors_capacity"
+            | "directors_send"
+            | "directors_provision"
+            | "directors_scale"
+            | "directors_capacity_state"
+            | "directors_backlog_plan"
+            | "directors_events"
+            | "directors_inference_get"
+            | "directors_inference_plan"
+            | "directors_inference_apply"
+            | "directors_inference_rollback"
+            | "directors_inference_probe"
+            | "sessions_list"
+            | "sessions_search"
+            | "sessions_transcript"
+            | "transcript_attachments"
+            | "thread_transcript"
+            | "marbles_lineage"
+            | "capabilities_list"
+            | "capabilities_get"
+            | "capabilities_inventory"
+            | "capabilities_evidence"
+            | "spores_list"
+            | "spores_inspect"
+            | "spores_invoke"
+    )
+}
+
+async fn upstream_tool_call(
+    app: &Shared,
+    headers: &HeaderMap,
+    body: &Bytes,
+    control: bool,
+    request_id: &Value,
+    name: &str,
+) -> Response {
+    if let Err(response) = authorize_local(headers, name) {
+        return response;
+    }
+    proxy(
+        app,
+        headers,
+        body,
+        control,
+        false,
+        is_replay_safe_tool(name),
+        request_id,
+        Some(name),
+    )
+    .await
 }
 
 /// Tools the Rust ingress owns directly. Their catalog entry comes from WIT,
@@ -409,6 +474,26 @@ fn tool_consent(name: &str) -> Option<(&'static str, &'static str, &'static str)
         "directors_list" => Some(("directors", "list", "read")),
         "directors_get" => Some(("directors", "get", "read")),
         "directors_inspect" => Some(("directors", "inspect", "read")),
+        "directors_assign" => Some(("directors", "assign", "write")),
+        "directors_pause" => Some(("directors", "pause", "write")),
+        "directors_resume" => Some(("directors", "resume", "write")),
+        "directors_capacity" => Some(("directors", "capacity", "write")),
+        "directors_send" => Some(("directors", "send", "write")),
+        "directors_provision" => Some(("directors", "provision", "write")),
+        "directors_scale" => Some(("directors", "scale", "write")),
+        "sessions_list" => Some(("sessions", "list", "read")),
+        "sessions_search" => Some(("sessions", "search", "read")),
+        "sessions_transcript" => Some(("sessions", "transcript", "read")),
+        "transcript_attachments" => Some(("sessions", "attachments", "read")),
+        "thread_transcript" => Some(("sessions", "thread", "read")),
+        "marbles_lineage" => Some(("tasks", "lineage", "read")),
+        "capabilities_list" => Some(("capabilities", "list", "read")),
+        "capabilities_get" => Some(("capabilities", "get", "read")),
+        "capabilities_inventory" => Some(("capabilities", "inventory", "read")),
+        "capabilities_evidence" => Some(("capabilities", "evidence", "read")),
+        "spores_list" => Some(("spores", "list", "read")),
+        "spores_inspect" => Some(("spores", "inspect", "read")),
+        "spores_invoke" => Some(("spores", "invoke", "write")),
         "tasks_list" => Some(("tasks", "list", "read")),
         "tasks_get" => Some(("tasks", "get", "read")),
         "tasks_objective" => Some(("tasks", "objective", "read")),
@@ -734,7 +819,19 @@ async fn proxy_oauth_endpoint(
             warn!(%error, path, "fpl-auth compatibility proxy failed");
             json_response(
                 StatusCode::BAD_GATEWAY,
-                json!({"error": "temporary_unavailable"}),
+                rpc_error(
+                    Value::Null,
+                    -32011,
+                    "fpl-auth compatibility upstream unavailable",
+                    Some(json!({
+                        "kind": "dependency_unavailable",
+                        "retryable": true,
+                        "outcome_unknown": true,
+                        "upstream_status": 502,
+                        "method": path,
+                    })),
+                    Some("dependency_unavailable"),
+                ),
             )
         }
     }
@@ -1323,6 +1420,41 @@ fn extra_tool_entries() -> Vec<(&'static str, &'static str, Value)> {
             "Inspect one Director with detailed lane and model evidence.",
             json!({"type":"object","properties":{"desktop":{"type":"string"},"director_id":{"type":"string"},"sprint":{"type":"string"}},"additionalProperties":true}),
         ),
+        (
+            "directors_assign",
+            "Associate an existing canonical Marbles task id with the Director's existing backlog queue. Validates the task through the native Director path, refuses closed/cancelled tasks, and requires explicit Director write scope. This is not a generic prompt dispatch.",
+            json!({"type":"object","additionalProperties":false,"properties":{"director_id":{"type":"string"},"task_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"},"request_id":{"type":"string"}},"required":["director_id","task_id"]}),
+        ),
+        (
+            "directors_send",
+            "Run one scoped native Theseus Director message in the resolved Director identity and persist a hashed completion receipt. Native Theseus only; no Pi/ACP fallback and no generic agent prompt.",
+            json!({"type":"object","additionalProperties":false,"properties":{"director_id":{"type":"string"},"message":{"type":"string"},"request_id":{"type":"string"}},"required":["director_id","message"]}),
+        ),
+        (
+            "directors_pause",
+            "Pause new Director dispatch and refill without cancelling an in-flight worker.",
+            json!({"type":"object","additionalProperties":false,"properties":{"director_id":{"type":"string"},"reason":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"},"request_id":{"type":"string"}},"required":["director_id"]}),
+        ),
+        (
+            "directors_resume",
+            "Resume Director dispatch after an operator pause.",
+            json!({"type":"object","additionalProperties":false,"properties":{"director_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"},"request_id":{"type":"string"}},"required":["director_id"]}),
+        ),
+        (
+            "directors_capacity",
+            "Set the existing Director's bounded native worker capacity from 0 to 3.",
+            json!({"type":"object","properties":{"director_id":{"type":"string"},"value":{"type":"integer","minimum":0,"maximum":3},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"}},"required":["director_id","value"]}),
+        ),
+        (
+            "directors_scale",
+            "Set the existing Director's bounded native worker capacity from 0 to 3. Alias of the capacity control; no new scheduler.",
+            json!({"type":"object","properties":{"director_id":{"type":"string"},"value":{"type":"integer","minimum":0,"maximum":3},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"}},"required":["director_id","value"]}),
+        ),
+        (
+            "directors_provision",
+            "Provision one durable Director lane registry entry and pinned worktree through the existing native director-lane-init path. No second scheduler.",
+            json!({"type":"object","properties":{"director_id":{"type":"string"},"lane":{"type":"string"},"worktree":{"type":"string"},"context":{"type":"string"},"queue":{"type":"array","items":{"type":"string"}}},"required":["director_id","lane","worktree"]}),
+        ),
     ]
 }
 
@@ -1702,6 +1834,8 @@ async fn peer_tool_call(
                 "dependency": "peer",
                 "kind": "dependency_unavailable",
                 "retryable": true,
+                "outcome_unknown": true,
+                "upstream_status": 503,
                 "error": last_error,
             })),
             Some("dependency_unavailable"),
@@ -3048,6 +3182,8 @@ async fn external_tool_call(
                     Some(json!({
                         "kind": "dependency_unavailable",
                         "retryable": true,
+                        "outcome_unknown": true,
+                        "upstream_status": 502,
                         "tool": name,
                         "upstream": url
                     })),
@@ -3065,6 +3201,8 @@ async fn proxy(
     control: bool,
     merge_catalog: bool,
     replay_safe: bool,
+    request_id: &Value,
+    tool: Option<&str>,
 ) -> Response {
     let upstream = choose_upstream(app);
     upstream.inflight.fetch_add(1, Ordering::Relaxed);
@@ -3107,10 +3245,17 @@ async fn proxy(
                     return json_response(
                         StatusCode::BAD_GATEWAY,
                         rpc_error(
-                            Value::Null,
-                            -32002,
+                            request_id.clone(),
+                            -32011,
                             format!("upstream body failed: {error}"),
-                            Some(json!({"kind": "dependency_unavailable", "retryable": true})),
+                            Some(json!({
+                                "kind": "dependency_unavailable",
+                                "retryable": true,
+                                "outcome_unknown": !replay_safe,
+                                "upstream_status": 502,
+                                "tool": tool,
+                                "upstream": upstream.url
+                            })),
                             Some("dependency_unavailable"),
                         ),
                     );
@@ -3124,10 +3269,36 @@ async fn proxy(
                         Some(Instant::now() + Duration::from_secs(2));
                 }
             }
+            let bytes = if matches!(status.as_u16(), 502 | 503 | 504)
+                && !is_rpc_error_body(&bytes)
+            {
+                Bytes::from(
+                    serde_json::to_vec(&rpc_error(
+                        request_id.clone(),
+                        -32011,
+                        format!("upstream returned HTTP {}", status.as_u16()),
+                        Some(json!({
+                            "kind": "dependency_unavailable",
+                            "retryable": true,
+                            "outcome_unknown": !replay_safe,
+                            "upstream_status": status.as_u16(),
+                            "tool": tool,
+                            "upstream": upstream.url
+                        })),
+                        Some("dependency_unavailable"),
+                    ))
+                    .unwrap_or_else(|_| b"{}".to_vec()),
+                )
+            } else {
+                bytes
+            };
             let mut response = Response::new(axum::body::Body::from(bytes));
             *response.status_mut() = status;
             copy_header(&response_headers, response.headers_mut(), "content-type");
             copy_header(&response_headers, response.headers_mut(), "x-request-id");
+            if !response.headers().contains_key("x-request-id") {
+                copy_header(headers, response.headers_mut(), "x-request-id");
+            }
             copy_header(&response_headers, response.headers_mut(), "mcp-session-id");
             copy_header(&response_headers, response.headers_mut(), "retry-after");
             response.headers_mut().insert(
@@ -3144,12 +3315,15 @@ async fn proxy(
             json_response(
                 StatusCode::BAD_GATEWAY,
                 rpc_error(
-                    Value::Null,
+                    request_id.clone(),
                     -32011,
                     format!("upstream unavailable: {error}"),
                     Some(json!({
                         "kind": "dependency_unavailable",
                         "retryable": true,
+                        "outcome_unknown": !replay_safe,
+                        "upstream_status": 502,
+                        "tool": tool,
                         "upstream": upstream.url
                     })),
                     Some("dependency_unavailable"),
@@ -3167,6 +3341,145 @@ fn copy_header(from: &HeaderMap, to: &mut HeaderMap, name: &'static str) {
     }
 }
 
+fn gateway_origin() -> String {
+    for name in ["MYCELIUM_MCP_ORIGIN", "HOSTNAME"] {
+        if let Ok(value) = std::env::var(name) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return value.to_string();
+            }
+        }
+    }
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "gateway".to_string())
+}
+
+fn rpc_error_defaults(
+    code: i64,
+    message: &str,
+    kind: Option<&str>,
+) -> (&'static str, &'static str, &'static str, bool) {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("inference")
+        && (lower.contains("fail") || lower.contains("error") || lower.contains("unavailable"))
+    {
+        return (
+            "inference_failed",
+            "Upstream inference provider/config failed on the serving host; the opaque message alone does not distinguish credential, quota, or provider outage.",
+            "Check directors_inference_get, the host Bifrost/Geode reference, and provider quota before retrying; report the sanitized last failure from the server.",
+            false,
+        );
+    }
+    let (default_kind, cause, remediation, retryable) = match code {
+        -32700 => (
+            "parse_error",
+            "Request body is not valid JSON.",
+            "Fix the request JSON; do not retry unchanged.",
+            false,
+        ),
+        -32600 => (
+            "invalid_request",
+            "Request is not a valid JSON-RPC/MCP request.",
+            "Fix method/params shape per the tool schema; do not retry unchanged.",
+            false,
+        ),
+        -32601 => (
+            "unknown_tool",
+            "Tool absent from the serving gateway catalog (federation/routing gap); the backend may implement it.",
+            "Verify with tools/list; report the gateway catalog/routing gap for this tool. Do not retry.",
+            false,
+        ),
+        -32602 => (
+            "invalid_params",
+            "Arguments failed server-side validation.",
+            "Correct arguments against the tool inputSchema and resend.",
+            false,
+        ),
+        -32001 => (
+            "unauthorized",
+            "Gateway rejected the credential or authenticated identity is incomplete.",
+            "Re-authenticate with a credential for this resource/scope; do not retry unchanged.",
+            false,
+        ),
+        -32003 => (
+            "forbidden_scope",
+            "Principal lacks the scope/grant/consent/placement needed on this origin.",
+            "Read data (allowed_*/required/pinned_projects); an owner must change the grant. Do not retry unchanged.",
+            false,
+        ),
+        -32004 => (
+            "not_configured",
+            "Required server configuration, origin, or state is missing on the serving host.",
+            "Report the missing piece named in message/data to the host owner; do not retry until it is configured.",
+            false,
+        ),
+        -32005 => (
+            "not_found",
+            "The named object does not exist in the authorized scope.",
+            "Verify the id with a list/search call; do not retry the same id.",
+            false,
+        ),
+        -32006 => (
+            "conflict",
+            "State changed under the call (revision CAS, cycle, or stale catalog).",
+            "Re-read current state/revision, then retry with fresh values.",
+            true,
+        ),
+        -32007 => (
+            "too_large",
+            "Input exceeds a server size/count bound.",
+            "Shrink or split the input to the bound named in the message.",
+            false,
+        ),
+        -32008 => (
+            "busy",
+            "Connector state is busy.",
+            "Retry after a short backoff; verify writes before replaying them.",
+            true,
+        ),
+        -32009 => (
+            "integrity_mismatch",
+            "Digest/media/integrity check failed against the bound artifact.",
+            "Re-stage/re-read the artifact and retry with matching digest/media.",
+            false,
+        ),
+        -32010 => (
+            "precondition_failed",
+            "A precondition (complete upload, current revision) is not met.",
+            "Satisfy the precondition named in the message, then retry.",
+            false,
+        ),
+        -32011 => (
+            "dependency_unavailable",
+            "A dependency/origin/upstream is unavailable or overloaded.",
+            "Retry after backoff; verify any write before replaying.",
+            true,
+        ),
+        -32012 => (
+            "admission_deferred",
+            "Resource admission deferred or saturated the request.",
+            "Retry after backoff; reduce concurrency if it persists.",
+            true,
+        ),
+        -32013 => (
+            "overloaded",
+            "Serving connector is over a resource ceiling.",
+            "Retry after backoff; report if it persists across origins.",
+            true,
+        ),
+        _ => (
+            "internal",
+            "Untyped gateway error; no structured cause was supplied.",
+            "Report code/message/correlation_id verbatim; do not invent a root cause.",
+            false,
+        ),
+    };
+    (kind.unwrap_or(default_kind), cause, remediation, retryable)
+}
+
 fn rpc_error(
     id: Value,
     code: i64,
@@ -3174,13 +3487,165 @@ fn rpc_error(
     data: Option<Value>,
     kind: Option<&str>,
 ) -> Value {
-    let mut error = json!({"code": code, "message": message.into()});
-    if let Some(data) = data {
-        error["data"] = data;
-    } else if let Some(kind) = kind {
-        error["data"] = json!({"kind": kind});
+    let message = message.into();
+    // Rich envelope: caller/upstream-supplied data wins verbatim; defaults
+    // only fill gaps so no error leaves the gateway opaque. Mirrors the
+    // backend errorData() defaults and the Muse connector client mapping.
+    let (kind, cause, remediation, retryable) = rpc_error_defaults(code, &message, kind);
+    let mut merged = json!({
+        "kind": kind,
+        "cause": cause,
+        "remediation": remediation,
+        "retryable": retryable,
+        "outcome_unknown": false,
+        "origin": gateway_origin(),
+    });
+    match data {
+        Some(Value::Object(supplied)) => {
+            for (key, value) in supplied {
+                merged[key] = value;
+            }
+        }
+        Some(Value::Null) | None => {}
+        Some(other) => {
+            merged["data"] = other;
+        }
     }
-    json!({"jsonrpc": "2.0", "id": id, "error": error})
+    if !id.is_null() {
+        merged["request_id"] = id.clone();
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": code, "message": message, "data": merged}
+    })
+}
+
+fn is_rpc_error_body(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .is_some_and(|value| value.get("error").is_some_and(Value::is_object))
+}
+
+fn correlation_id(headers: &HeaderMap, request_id: &Value) -> Option<String> {
+    if let Some(value) = headers.get("x-request-id").and_then(|v| v.to_str().ok()) {
+        let value = value.trim();
+        if !value.is_empty()
+            && value.len() <= 128
+            && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        {
+            return Some(value.to_string());
+        }
+    }
+    match request_id {
+        Value::String(value) if !value.is_empty() && value.len() <= 128 => Some(value.clone()),
+        Value::Number(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+/// Fill tool/method/correlation/request/origin context on JSON-RPC errors
+/// without replacing upstream-supplied `error.data`. This is the boundary
+/// that keeps backend envelope fields intact end-to-end.
+async fn enrich_error_response(
+    response: Response,
+    headers: &HeaderMap,
+    method: &str,
+    tool: Option<&str>,
+    request_id: &Value,
+) -> Response {
+    let correlation = correlation_id(headers, request_id);
+    let (mut parts, body) = response.into_parts();
+    let content_type = parts
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !content_type.contains("application/json") {
+        if let Some(value) = correlation.as_deref() {
+            if let Ok(value) = HeaderValue::from_str(value) {
+                parts
+                    .headers
+                    .entry(HeaderName::from_static("x-request-id"))
+                    .or_insert(value);
+            }
+        }
+        return Response::from_parts(parts, body);
+    }
+    let bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => return Response::from_parts(parts, axum::body::Body::empty()),
+    };
+    let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) else {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    let Some(error) = value.get_mut("error").and_then(Value::as_object_mut) else {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32000);
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("gateway error")
+        .to_string();
+    let supplied_kind = error
+        .get("data")
+        .and_then(|data| data.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let (kind, cause, remediation, retryable) =
+        rpc_error_defaults(code, &message, supplied_kind.as_deref());
+    let data = error
+        .entry("data".to_string())
+        .or_insert_with(|| json!({}));
+    if !data.is_object() {
+        let supplied = data.clone();
+        *data = json!({"data": supplied});
+    }
+    let data = data.as_object_mut().expect("data normalized to object");
+    data.entry("kind".to_string())
+        .or_insert_with(|| json!(kind));
+    data.entry("cause".to_string())
+        .or_insert_with(|| json!(cause));
+    data.entry("remediation".to_string())
+        .or_insert_with(|| json!(remediation));
+    data.entry("retryable".to_string())
+        .or_insert_with(|| json!(retryable));
+    let outcome_unknown = matches!(parts.status.as_u16(), 502 | 503 | 504)
+        && tool.is_some_and(|name| !is_replay_safe_tool(name));
+    data.entry("outcome_unknown".to_string())
+        .or_insert_with(|| json!(outcome_unknown));
+    data.entry("origin".to_string())
+        .or_insert_with(|| json!(gateway_origin()));
+    if matches!(parts.status.as_u16(), 502 | 503 | 504) {
+        data.entry("upstream_status".to_string())
+            .or_insert_with(|| json!(parts.status.as_u16()));
+    }
+    if let Some(tool) = tool {
+        data.entry("tool".to_string())
+            .or_insert_with(|| json!(tool));
+    }
+    if !method.is_empty() {
+        data.entry("method".to_string())
+            .or_insert_with(|| json!(method));
+    }
+    if !request_id.is_null() {
+        data.entry("request_id".to_string())
+            .or_insert_with(|| request_id.clone());
+    }
+    if let Some(value) = correlation.as_deref() {
+        data.entry("correlation_id".to_string())
+            .or_insert_with(|| json!(value));
+        if let Ok(value) = HeaderValue::from_str(value) {
+            parts
+                .headers
+                .entry(HeaderName::from_static("x-request-id"))
+                .or_insert(value);
+        }
+    }
+    let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| bytes.to_vec());
+    Response::from_parts(parts, axum::body::Body::from(bytes))
 }
 
 fn json_response(status: StatusCode, value: Value) -> Response {
@@ -3279,4 +3744,83 @@ async fn metrics(State(app): State<Shared>) -> Response {
         HeaderValue::from_static("text/plain; version=0.0.4"),
     );
     response
+}
+
+
+#[cfg(test)]
+mod upstream_routing_tests {
+    use super::*;
+
+    #[test]
+    fn director_write_tools_proxy_to_backend() {
+        for name in [
+            "directors_assign",
+            "directors_send",
+            "directors_pause",
+            "directors_resume",
+            "directors_capacity",
+            "directors_scale",
+            "directors_provision",
+            "sessions_list",
+            "capabilities_list",
+            "spores_list",
+        ] {
+            assert!(is_upstream_tool(name), "{name} must proxy to the backend");
+            assert!(tool_consent(name).is_some(), "{name} needs a consent entry");
+        }
+    }
+
+    #[test]
+    fn native_and_external_tools_do_not_proxy() {
+        for name in ["directors_list", "directors_get", "tasks_create", "agents_list"] {
+            assert!(!is_upstream_tool(name), "{name} is native/WIT, not upstream");
+        }
+    }
+
+    #[test]
+    fn director_write_tools_are_in_catalog() {
+        let names: Vec<&str> = extra_tool_entries().iter().map(|(n, _, _)| *n).collect();
+        assert!(names.contains(&"directors_assign"));
+        assert!(names.contains(&"directors_send"));
+        assert_eq!(names.len(), 11);
+    }
+
+    #[test]
+    fn rpc_error_envelope_preserves_supplied_data() {
+        let value = rpc_error(
+            json!("req-1"),
+            -32003,
+            "outside write scope",
+            Some(json!({
+                "tool": "tasks_create",
+                "allowed_write_projects": ["mycelium"],
+                "cause": "backend cause wins",
+                "retryable": false
+            })),
+            Some("authorization"),
+        );
+        let data = &value["error"]["data"];
+        assert_eq!(data["kind"], "authorization");
+        assert_eq!(data["cause"], "backend cause wins");
+        assert_eq!(data["allowed_write_projects"][0], "mycelium");
+        assert_eq!(data["request_id"], "req-1");
+        assert!(data["remediation"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(data["origin"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn rpc_error_unknown_tool_is_rich_and_not_retryable() {
+        let value = rpc_error(
+            json!(7),
+            -32601,
+            "unknown or unsupported tool: directors_send",
+            Some(json!({"tool": "directors_send"})),
+            Some("not_found"),
+        );
+        let data = &value["error"]["data"];
+        assert_eq!(data["tool"], "directors_send");
+        assert_eq!(data["retryable"], false);
+        assert!(data["cause"].as_str().unwrap().contains("federation"));
+        assert!(data["remediation"].as_str().unwrap().contains("tools/list"));
+    }
 }
