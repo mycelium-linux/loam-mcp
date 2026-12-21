@@ -73,12 +73,13 @@ use the full concurrency budget; data tools are bounded to `max - reserve`, so
 data work cannot starve the reserved control plane. Saturation returns a typed
 `429` busy error instead of queueing without bound.
 
-### External MCP providers (Unibus)
+### External MCP providers
 
-The gateway can merge external MCP catalogs (for example the `unibus-mcp`
-bridge that fronts Blender, Ghidra and SolidCraft) into its own `tools/list` and
-route their calls by tool name. Configure a declarative `.soil` config image
-directory with `LOAM_GATEWAY_CONFIG_IMAGE_DIR`:
+The gateway can merge external Streamable HTTP MCP catalogs (for example the
+`unibus-mcp` bridge that fronts Blender, Ghidra and SolidCraft, or a Beeper
+Desktop MCP bridge) into its own `tools/list` and route their calls by tool
+name. Configure a declarative `.soil` config image directory with
+`LOAM_GATEWAY_CONFIG_IMAGE_DIR`:
 
 ```soil
 (mcp-config
@@ -86,13 +87,33 @@ directory with `LOAM_GATEWAY_CONFIG_IMAGE_DIR`:
   (:title "Unibus MCP")
   (:transport "http")
   (:url "http://unibus.myc:18791/mcp"))
+
+(mcp-config
+  (:id "beeper")
+  (:title "Beeper Desktop")
+  (:transport "http")
+  (:url "http://100.108.9.93:18895/v0/mcp")
+  (:prefix "beeper__")
+  (:allow-principals "avery@fpl.dev")
+  (:bearer-token-file "/home/ajmwagar/.config/mycelium/beeper-mcp.token"))
 ```
 
-The gateway reads `:url` from `*.soil` files without evaluating code, caches
-the merged catalog for `LOAM_GATEWAY_EXTERNAL_MCP_CACHE_MS` (default 15000),
-and forwards matching `tools/call` requests to that upstream. Direct URLs can
-also be supplied with `LOAM_GATEWAY_EXTERNAL_MCP_URLS`. External tool names
-containing `__` require `mcp:write` on the caller's token.
+The gateway parses `*.soil` config images without evaluating code, caches the
+merged catalog for `LOAM_GATEWAY_EXTERNAL_MCP_CACHE_MS` (default 15000), and
+forwards matching `tools/call` requests to that upstream. Direct URLs can also
+be supplied with `LOAM_GATEWAY_EXTERNAL_MCP_URLS` (legacy, unrestricted).
+
+Provider options:
+
+- `:prefix` prefixes upstream tool names (`beeper__search`, ...). Names
+  containing `__` require `mcp:write` on the caller's token.
+- `:allow-principals` restricts both catalog visibility and `tools/call` to the
+  listed authenticated principals (comma/whitespace separated or a list).
+  Empty/omitted means every authenticated `mcp:write` caller.
+- `:bearer-token-file` (preferred) reads an upstream Bearer token from a
+  protected file on each catalog/call request; `:bearer-token-env` reads it
+  from the gateway environment. The gateway injects the Bearer header while
+  keeping the credential out of agent-visible configuration.
 
 ### Local key authentication
 
