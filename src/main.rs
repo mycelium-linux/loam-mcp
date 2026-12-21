@@ -2,6 +2,7 @@ mod config;
 mod directors;
 mod loam;
 mod spores;
+mod store;
 mod wit;
 
 use std::collections::hash_map::DefaultHasher;
@@ -292,6 +293,9 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             Some(name) if wit_native_enabled(&app, name) => {
                 native_wit(&app, &headers, &request, &request_id, name).await
             }
+            Some(name) if store::is_store_tool(name) => {
+                store::call(&app, &headers, &request, &request_id, name).await
+            }
             Some(name) => {
                 if let Some(response) =
                     dynamic_tool_call(&app, &headers, &request, &request_id, name).await
@@ -444,6 +448,11 @@ fn tool_consent(name: &str) -> Option<(&'static str, &'static str, &'static str)
         "loam_image_edit" | "loam_image_eval" | "loam_image_start" | "loam_image_stop" => {
             Some(("vfs", "write", "write"))
         }
+        "store_catalog" | "store_search" | "store_installed" | "store_plan" | "store_reviews" => {
+            Some(("store", "list", "read"))
+        }
+        "store_review_add" => Some(("store", "review", "write")),
+        "store_install" => Some(("store", "install", "write")),
         _ => None,
     }
 }
@@ -581,9 +590,7 @@ fn header_consent_allows(headers: &HeaderMap, tool: &str) -> bool {
                 consent_operation_allow(&consent, resource, &[operation])
             }
             None => {
-                let (resource, operation) = tool
-                    .split_once('_')
-                    .unwrap_or((tool, "call"));
+                let (resource, operation) = tool.split_once('_').unwrap_or((tool, "call"));
                 consent_operation_allow(&consent, resource, &[operation, "*"])
                     || !consent_has_resource(&consent, resource)
             }
@@ -595,9 +602,9 @@ fn consent_has_resource(consent: &Value, resource: &str) -> bool {
     consent
         .as_array()
         .map(|entries| {
-            entries.iter().any(|entry| {
-                entry.get("resource").and_then(Value::as_str) == Some(resource)
-            })
+            entries
+                .iter()
+                .any(|entry| entry.get("resource").and_then(Value::as_str) == Some(resource))
         })
         .unwrap_or(false)
 }
@@ -1293,6 +1300,9 @@ fn extra_tool_entries() -> Vec<(&'static str, &'static str, Value)> {
             json!({"type":"object","properties":{"desktop":{"type":"string"},"director_id":{"type":"string"},"sprint":{"type":"string"}},"additionalProperties":true}),
         ),
     ]
+    .into_iter()
+    .chain(store::extra_tool_entries())
+    .collect()
 }
 
 async fn refresh_installed_catalog(app: &Shared) {
@@ -1350,7 +1360,8 @@ fn normalize_provider_result(value: Value) -> Value {
     if let Some(object) = value.as_object() {
         if object.len() == 1 {
             if let Some(Value::String(text)) = object.get("ok") {
-                return serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.clone()));
+                return serde_json::from_str::<Value>(text)
+                    .unwrap_or_else(|_| Value::String(text.clone()));
             }
         }
     }
@@ -1421,7 +1432,9 @@ async fn dynamic_tool_call(
     if name.starts_with("tasks_") {
         let principal = header_str(headers, "x-mycelium-principal").trim();
         if !principal.is_empty() {
-            command.arg("--env").arg(format!("TASK_PRINCIPAL={principal}"));
+            command
+                .arg("--env")
+                .arg(format!("TASK_PRINCIPAL={principal}"));
         }
         if let Some(allowed) = task_project_scope(principal) {
             command
@@ -1640,6 +1653,11 @@ fn is_replay_safe_tool(name: &str) -> bool {
             | "sessions_transcript"
             | "spores_list"
             | "spores_inspect"
+            | "store_catalog"
+            | "store_search"
+            | "store_installed"
+            | "store_plan"
+            | "store_reviews"
             | "directors_list"
             | "directors_get"
             | "directors_inspect"

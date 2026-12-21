@@ -230,3 +230,21 @@ write gates), agents/providers/journals families (signed delegation and fleet
 state), and vfs transfer/media tools. The Soil image is still hosted through
 loamd's external source-image runtime rather than the compiled in-process WASM
 image.
+
+## Spore Store tools
+
+When a signed Spore Store service is available, the gateway exposes native
+`store_*` tools in `tools/list` (no proxy hop):
+
+- `store_catalog` — list/search the signed catalog with available/installed/update state.
+- `store_search` — use the Store service's own ranked search.
+- `store_installed` — list Spores installed on this host.
+- `store_plan` — read the classified update plan (`live`/`restart`/`consent`/`system`/`hold`).
+- `store_reviews` — read digest-bound ratings and comments for one Spore build.
+- `store_review_add` — post/edit a digest-bound review or comment as the calling principal (requires `mcp:write`).
+- `store_install` — install or update one Spore by id through the host's `soil install` authority (requires `mcp:write`).
+
+Configure the Store service base URL with `LOAM_GATEWAY_STORE_URL` (default
+`http://127.0.0.1:8800`). The Store remains the authority for signature and
+package verification; the MCP tools only call its loopback API and forward the
+caller's `x-mycelium-principal` header for review attribution.
