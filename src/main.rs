@@ -3,6 +3,7 @@ mod directors;
 mod loam;
 mod peers;
 mod spores;
+mod store;
 mod wit;
 
 use std::collections::hash_map::DefaultHasher;
@@ -322,6 +323,9 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             Some(name) if is_upstream_tool(name) => {
                 upstream_tool_call(&app, &headers, &body, control, &request_id, name).await
             }
+            Some(name) if store::is_store_tool(name) => {
+                store::call(&app, &headers, &request, &request_id, name).await
+            }
             Some(name) => {
                 if let Some(response) =
                     dynamic_tool_call(&app, &headers, &request, &request_id, name).await
@@ -562,6 +566,11 @@ fn tool_consent(name: &str) -> Option<(&'static str, &'static str, &'static str)
         "loam_image_edit" | "loam_image_eval" | "loam_image_start" | "loam_image_stop" => {
             Some(("vfs", "write", "write"))
         }
+        "store_catalog" | "store_search" | "store_installed" | "store_plan" | "store_reviews" => {
+            Some(("store", "list", "read"))
+        }
+        "store_review_add" => Some(("store", "review", "write")),
+        "store_install" => Some(("store", "install", "write")),
         _ => None,
     }
 }
@@ -1456,6 +1465,9 @@ fn extra_tool_entries() -> Vec<(&'static str, &'static str, Value)> {
             json!({"type":"object","properties":{"director_id":{"type":"string"},"lane":{"type":"string"},"worktree":{"type":"string"},"context":{"type":"string"},"queue":{"type":"array","items":{"type":"string"}}},"required":["director_id","lane","worktree"]}),
         ),
     ]
+    .into_iter()
+    .chain(store::extra_tool_entries())
+    .collect()
 }
 
 async fn refresh_installed_catalog(app: &Shared) {
@@ -1903,6 +1915,11 @@ fn is_replay_safe_tool(name: &str) -> bool {
             | "sessions_transcript"
             | "spores_list"
             | "spores_inspect"
+            | "store_catalog"
+            | "store_search"
+            | "store_installed"
+            | "store_plan"
+            | "store_reviews"
             | "directors_list"
             | "directors_get"
             | "directors_inspect"
@@ -3782,7 +3799,7 @@ mod upstream_routing_tests {
         let names: Vec<&str> = extra_tool_entries().iter().map(|(n, _, _)| *n).collect();
         assert!(names.contains(&"directors_assign"));
         assert!(names.contains(&"directors_send"));
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 18); // 11 gateway + 7 store (integration)
     }
 
     #[test]

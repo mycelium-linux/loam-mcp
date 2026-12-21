@@ -43,6 +43,8 @@ pub struct Config {
     /// Whether native image tools (/loamd image IPC) are served locally. A
     /// node without the image advertises/forwards those tools to a peer.
     pub loam_image_enabled: bool,
+    /// Loopback Spore Store service base URL used by native `store_*` tools.
+    pub store_url: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +241,11 @@ impl Config {
                 .map(|value| value.trim().trim_end_matches('/').to_string())
                 .filter(|value| !value.is_empty()),
             loam_image_enabled: env_bool("LOAM_GATEWAY_LOAM_IMAGE", true),
+            store_url: env::var("LOAM_GATEWAY_STORE_URL")
+                .ok()
+                .map(|value| value.trim().trim_end_matches('/').to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "http://127.0.0.1:8800".to_string()),
         }
     }
 }
