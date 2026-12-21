@@ -29,6 +29,8 @@ pub struct Config {
     pub records_book: Option<String>,
     pub records_collection: String,
     pub vfs_root: Option<String>,
+    /// Loopback Spore Store service base URL used by native `store_*` tools.
+    pub store_url: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,7 +160,9 @@ impl Config {
                 .ok()
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| {
-                    home_path(".local/bin/loam-provider-call").display().to_string()
+                    home_path(".local/bin/loam-provider-call")
+                        .display()
+                        .to_string()
                 }),
             records_root: env::var("LOAM_GATEWAY_RECORDS_ROOT")
                 .ok()
@@ -170,7 +174,11 @@ impl Config {
             records_book: env::var("LOAM_GATEWAY_RECORDS_BOOK")
                 .ok()
                 .filter(|value| !value.trim().is_empty())
-                .or_else(|| env::var("MYCELIUM_DIRECTOR_BOOK").ok().filter(|value| !value.trim().is_empty())),
+                .or_else(|| {
+                    env::var("MYCELIUM_DIRECTOR_BOOK")
+                        .ok()
+                        .filter(|value| !value.trim().is_empty())
+                }),
             records_collection: env::var("LOAM_GATEWAY_RECORDS_COLLECTION")
                 .ok()
                 .filter(|value| !value.trim().is_empty())
@@ -182,6 +190,11 @@ impl Config {
                     let path = home_path(".local/share/theseus/vfs");
                     path.is_dir().then(|| path.display().to_string())
                 }),
+            store_url: env::var("LOAM_GATEWAY_STORE_URL")
+                .ok()
+                .map(|value| value.trim().trim_end_matches('/').to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "http://127.0.0.1:8800".to_string()),
         }
     }
 }
