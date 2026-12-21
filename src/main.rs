@@ -3361,13 +3361,13 @@ fn rpc_error_defaults(
     code: i64,
     message: &str,
     kind: Option<&str>,
-) -> (&'static str, &'static str, &'static str, bool) {
+) -> (String, &'static str, &'static str, bool) {
     let lower = message.to_ascii_lowercase();
     if lower.contains("inference")
         && (lower.contains("fail") || lower.contains("error") || lower.contains("unavailable"))
     {
         return (
-            "inference_failed",
+            "inference_failed".to_string(),
             "Upstream inference provider/config failed on the serving host; the opaque message alone does not distinguish credential, quota, or provider outage.",
             "Check directors_inference_get, the host Bifrost/Geode reference, and provider quota before retrying; report the sanitized last failure from the server.",
             false,
@@ -3477,7 +3477,7 @@ fn rpc_error_defaults(
             false,
         ),
     };
-    (kind.unwrap_or(default_kind), cause, remediation, retryable)
+    (kind.unwrap_or(default_kind).to_string(), cause, remediation, retryable)
 }
 
 fn rpc_error(
