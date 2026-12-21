@@ -270,7 +270,14 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
     if let Some(value) = incoming_headers.get("authorization") {
         headers.insert(HeaderName::from_static("authorization"), value.clone());
     }
-    for name in ["x-loam-local-catalog", "x-loam-federation-hop", "x-request-id"] {
+    for name in [
+        "x-loam-local-catalog",
+        "x-loam-federation-hop",
+        "x-request-id",
+        // Signed delegation is verified by the backend itself; preserving it
+        // keeps backend authority on the signed claims, not synthetic headers.
+        "x-mycelium-delegation",
+    ] {
         if let Some(value) = incoming_headers.get(name) {
             headers.insert(HeaderName::from_static(name), value.clone());
         }
@@ -2916,6 +2923,19 @@ fn header_hash(headers: &HeaderMap) -> u64 {
     hasher.finish()
 }
 
+/// Authorization for the loopback Node backend. The backend gate accepts its
+/// static token or a signed delegation, not the caller's OAuth bearer; the
+/// gateway has already authenticated the caller (fpl-auth vouch) and checked
+/// scope/consent, and identity travels in the x-mycelium-* headers the
+/// backend rechecks. Peer/external forwarding keeps the caller bearer and
+/// never sees this token.
+fn upstream_authorization(caller: Option<&str>, configured: Option<&str>) -> Option<String> {
+    match configured.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(token) => Some(format!("Bearer {token}")),
+        None => caller.map(str::to_string),
+    }
+}
+
 fn forward_headers(
     mut builder: reqwest::RequestBuilder,
     headers: &HeaderMap,
@@ -3215,6 +3235,16 @@ async fn proxy(
             .header("content-type", "application/json")
             .body(body.clone());
         builder = forward_headers(builder, headers);
+        let configured_token = std::env::var("LOAM_GATEWAY_UPSTREAM_TOKEN")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| std::env::var("MYCELIUM_MCP_TOKEN").ok());
+        if let Some(authorization) = upstream_authorization(
+            headers.get("authorization").and_then(|value| value.to_str().ok()),
+            configured_token.as_deref(),
+        ) {
+            builder = builder.header("authorization", authorization);
+        }
         if attempt > 1 {
             builder = builder.header("connection", "close");
         }
@@ -3783,6 +3813,23 @@ mod upstream_routing_tests {
         assert!(names.contains(&"directors_assign"));
         assert!(names.contains(&"directors_send"));
         assert_eq!(names.len(), 11);
+    }
+
+    #[test]
+    fn upstream_authorization_prefers_backend_token() {
+        assert_eq!(
+            upstream_authorization(Some("Bearer caller"), Some("backend")).as_deref(),
+            Some("Bearer backend")
+        );
+        assert_eq!(
+            upstream_authorization(Some("Bearer caller"), Some("  ")).as_deref(),
+            Some("Bearer caller")
+        );
+        assert_eq!(
+            upstream_authorization(Some("Bearer caller"), None).as_deref(),
+            Some("Bearer caller")
+        );
+        assert_eq!(upstream_authorization(None, None), None);
     }
 
     #[test]
