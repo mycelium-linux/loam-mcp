@@ -3234,11 +3234,20 @@ async fn proxy(
             .post(format!("{}/mcp", upstream.url))
             .header("content-type", "application/json")
             .body(body.clone());
-        builder = forward_headers(builder, headers);
         let configured_token = std::env::var("LOAM_GATEWAY_UPSTREAM_TOKEN")
             .ok()
             .filter(|value| !value.trim().is_empty())
             .or_else(|| std::env::var("MYCELIUM_MCP_TOKEN").ok());
+        // reqwest header() appends: drop the caller bearer before forwarding
+        // or the backend sees a duplicated Authorization and rejects it.
+        let mut forward = headers.clone();
+        if configured_token
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            forward.remove("authorization");
+        }
+        builder = forward_headers(builder, &forward);
         if let Some(authorization) = upstream_authorization(
             headers.get("authorization").and_then(|value| value.to_str().ok()),
             configured_token.as_deref(),
