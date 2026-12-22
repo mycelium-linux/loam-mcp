@@ -29,6 +29,20 @@ pub struct Config {
     pub records_book: Option<String>,
     pub records_collection: String,
     pub vfs_root: Option<String>,
+    /// Static peer MCP gateway base URLs (comma-separated env).
+    pub peer_urls: Vec<String>,
+    /// Discover `kind: mcp` application leases from `mycelium services --json`.
+    pub peer_discovery: bool,
+    pub discovery_bin: Option<String>,
+    pub peer_refresh: Duration,
+    /// Bearer token used to fetch a peer's local tools/list catalog.
+    pub peer_token: Option<String>,
+    /// This node's Mycelium node id, to avoid selecting our own lease as a peer.
+    pub node_id: Option<String>,
+    pub advertise_url: Option<String>,
+    /// Whether native image tools (/loamd image IPC) are served locally. A
+    /// node without the image advertises/forwards those tools to a peer.
+    pub loam_image_enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +97,23 @@ impl Config {
                 }
             }
         }
+        let peer_urls = env_list("LOAM_GATEWAY_PEER_URLS");
+        let discovery_bin = env::var("LOAM_GATEWAY_DISCOVERY_BIN")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                let path = home_path(".mycelium/bin/mycelium");
+                path.is_file().then(|| path.display().to_string())
+            });
+        let peer_token = env::var("LOAM_GATEWAY_PEER_TOKEN")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                env::var("MYCELIUM_MCP_LOCAL_TOKEN")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            });
         Self {
             listen: env::var("LOAM_GATEWAY_LISTEN")
                 .unwrap_or_else(|_| "127.0.0.1:18797".to_string()),
@@ -158,7 +189,9 @@ impl Config {
                 .ok()
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| {
-                    home_path(".local/bin/loam-provider-call").display().to_string()
+                    home_path(".local/bin/loam-provider-call")
+                        .display()
+                        .to_string()
                 }),
             records_root: env::var("LOAM_GATEWAY_RECORDS_ROOT")
                 .ok()
@@ -170,7 +203,11 @@ impl Config {
             records_book: env::var("LOAM_GATEWAY_RECORDS_BOOK")
                 .ok()
                 .filter(|value| !value.trim().is_empty())
-                .or_else(|| env::var("MYCELIUM_DIRECTOR_BOOK").ok().filter(|value| !value.trim().is_empty())),
+                .or_else(|| {
+                    env::var("MYCELIUM_DIRECTOR_BOOK")
+                        .ok()
+                        .filter(|value| !value.trim().is_empty())
+                }),
             records_collection: env::var("LOAM_GATEWAY_RECORDS_COLLECTION")
                 .ok()
                 .filter(|value| !value.trim().is_empty())
@@ -182,7 +219,50 @@ impl Config {
                     let path = home_path(".local/share/theseus/vfs");
                     path.is_dir().then(|| path.display().to_string())
                 }),
+            peer_urls,
+            peer_discovery: env_bool("LOAM_GATEWAY_SERVICE_DISCOVERY", false),
+            discovery_bin,
+            peer_refresh: Duration::from_millis(
+                env::var("LOAM_GATEWAY_PEER_REFRESH_MS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(15_000)
+                    .max(100),
+            ),
+            peer_token,
+            node_id: env::var("LOAM_GATEWAY_NODE_ID")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            advertise_url: env::var("LOAM_GATEWAY_ADVERTISE_URL")
+                .ok()
+                .map(|value| value.trim().trim_end_matches('/').to_string())
+                .filter(|value| !value.is_empty()),
+            loam_image_enabled: env_bool("LOAM_GATEWAY_LOAM_IMAGE", true),
         }
+    }
+}
+
+fn env_list(name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(raw) = env::var(name) {
+        for value in raw.split(',') {
+            let value = value.trim().trim_end_matches('/').to_string();
+            if !value.is_empty() && !out.iter().any(|seen| seen == &value) {
+                out.push(value);
+            }
+        }
+    }
+    out
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    match env::var(name) {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => default,
     }
 }
 

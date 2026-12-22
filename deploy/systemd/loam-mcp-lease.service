@@ -1,0 +1,15 @@
+[Unit]
+Description=Publish the Loam MCP gateway Mycelium service lease
+After=network-online.target loam-mcp-gateway.service
+Wants=network-online.target loam-mcp-gateway.service
+
+[Service]
+Type=simple
+Environment=HOME=/home/ajmwagar
+EnvironmentFile=/home/ajmwagar/.config/mycelium/mcp-lease.env
+ExecStart=/home/ajmwagar/work/mcp-gateway-loam-1214/gateway/scripts/publish-mcp-lease.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

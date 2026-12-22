@@ -19,6 +19,12 @@ target = "wasm32-wasip2"
 [launch]
 default = "image"
 
+[anycast]
+name = "mcp"
+kind = "mcp"
+alpns = ["soil/mcp/1"]
+ttl_secs = 240
+
 [[surfaces]]
 name = "image"
 kind = "web"
