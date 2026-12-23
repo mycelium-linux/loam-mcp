@@ -1,6 +1,20 @@
 use std::env;
 use std::time::Duration;
 
+/// One external Streamable HTTP MCP provider declared in an `mcp-config` image
+/// or supplied through `LOAM_GATEWAY_EXTERNAL_MCP_URLS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalMcpProvider {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub prefix: String,
+    /// Empty means available to every authenticated `mcp:write` caller.
+    pub allow_principals: Vec<String>,
+    pub bearer_token_env: Option<String>,
+    pub bearer_token_file: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: String,
@@ -19,7 +33,7 @@ pub struct Config {
     pub wit_families: String,
     pub wit_catalog: bool,
     pub wit_cache: Duration,
-    pub external_mcp_urls: Vec<String>,
+    pub external_mcp_providers: Vec<ExternalMcpProvider>,
     pub external_mcp_cache: Duration,
     pub installed_spore_roots: Vec<String>,
     pub installed_wit_enabled: bool,
@@ -70,12 +84,20 @@ impl Config {
             "none" | "off" | "0" => NativeMode::None,
             _ => NativeMode::Directors,
         };
-        let mut external_mcp_urls: Vec<String> = Vec::new();
+        let mut external_mcp_providers: Vec<ExternalMcpProvider> = Vec::new();
         if let Ok(raw) = env::var("LOAM_GATEWAY_EXTERNAL_MCP_URLS") {
-            for value in raw.split(',') {
-                let value = value.trim().trim_end_matches('/').to_string();
-                if !value.is_empty() && !external_mcp_urls.iter().any(|seen| seen == &value) {
-                    external_mcp_urls.push(value);
+            for (index, value) in raw.split(',').enumerate() {
+                let url = value.trim().trim_end_matches('/').to_string();
+                if !url.is_empty() && !external_mcp_providers.iter().any(|seen| seen.url == url) {
+                    external_mcp_providers.push(ExternalMcpProvider {
+                        id: format!("external-{}", index + 1),
+                        title: String::new(),
+                        url,
+                        prefix: String::new(),
+                        allow_principals: Vec::new(),
+                        bearer_token_env: None,
+                        bearer_token_file: None,
+                    });
                 }
             }
         }
@@ -88,11 +110,12 @@ impl Config {
                 paths.sort();
                 for path in paths {
                     if let Ok(text) = std::fs::read_to_string(&path) {
-                        for url in config_image_urls(&text) {
-                            let url = url.trim_end_matches('/').to_string();
-                            if !url.is_empty() && !external_mcp_urls.iter().any(|seen| seen == &url)
+                        for mut provider in config_image_providers(&text) {
+                            provider.url = provider.url.trim_end_matches('/').to_string();
+                            if !provider.url.is_empty()
+                                && !external_mcp_providers.iter().any(|seen| seen.url == provider.url)
                             {
-                                external_mcp_urls.push(url);
+                                external_mcp_providers.push(provider);
                             }
                         }
                     }
@@ -170,7 +193,7 @@ impl Config {
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(1_000),
             ),
-            external_mcp_urls,
+            external_mcp_providers,
             external_mcp_cache: Duration::from_millis(
                 env::var("LOAM_GATEWAY_EXTERNAL_MCP_CACHE_MS")
                     .ok()
@@ -299,48 +322,283 @@ fn installed_roots() -> Vec<String> {
     }
 }
 
-/// Extract HTTP MCP endpoint URLs from a Soil-style config image such as
-/// `(mcp-config (:id "unibus") (:transport "http") (:url "http://unibus.myc:18791/mcp"))`.
-/// The parser intentionally stays small: config images are declarative data,
-/// never executed by the gateway.
-fn config_image_urls(text: &str) -> Vec<String> {
-    let mut urls = Vec::new();
-    let bytes = text.as_bytes();
+/// Parse declarative `(mcp-config ...)` forms from a Soil-style config image.
+///
+/// Example:
+/// ```soil
+/// (mcp-config
+///   (:id "beeper")
+///   (:title "Beeper Desktop")
+///   (:transport "http")
+///   (:url "http://100.108.9.93:18895/v0/mcp")
+///   (:prefix "beeper__")
+///   (:allow-principals "avery@fpl.dev")
+///   (:bearer-token-file "/home/ajmwagar/.config/mycelium/beeper-mcp.token"))
+/// ```
+///
+/// The parser intentionally stays small: config images are declarative data and
+/// are never executed by the gateway.
+fn config_image_providers(text: &str) -> Vec<ExternalMcpProvider> {
+    let mut providers = Vec::new();
     let mut index = 0usize;
-    while let Some(offset) = text[index..].find(":url") {
-        let mut cursor = index + offset + ":url".len();
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
+    while let Some(expr) = parse_config_expr(text, &mut index) {
+        let ConfigExpr::List(items) = expr else {
+            continue;
+        };
+        if items.first().and_then(ConfigExpr::symbol) != Some("mcp-config") {
+            continue;
         }
-        if cursor < bytes.len() && bytes[cursor] == b'"' {
-            cursor += 1;
-            let start = cursor;
-            let mut escaped = false;
-            while cursor < bytes.len() {
-                let ch = bytes[cursor];
-                if escaped {
-                    escaped = false;
-                } else if ch == b'\\' {
-                    escaped = true;
-                } else if ch == b'"' {
-                    break;
+        let mut id = String::new();
+        let mut title = String::new();
+        let mut transport = String::new();
+        let mut url = String::new();
+        let mut prefix = String::new();
+        let mut allow_principals = Vec::new();
+        let mut bearer_token_env = None;
+        let mut bearer_token_file = None;
+        for item in items.iter().skip(1) {
+            let ConfigExpr::List(field) = item else {
+                continue;
+            };
+            let Some(key) = field.first().and_then(ConfigExpr::symbol) else {
+                continue;
+            };
+            let Some(value) = field.get(1) else {
+                continue;
+            };
+            match key {
+                ":id" => {
+                    if let Some(value) = value.text() {
+                        id = value;
+                    }
                 }
-                cursor += 1;
-            }
-            if cursor <= bytes.len() {
-                let raw = &text[start..cursor.min(text.len())];
-                let value = raw.replace("\\\"", "\"").replace("\\\\", "\\");
-                if value.starts_with("http://") || value.starts_with("https://") {
-                    urls.push(value);
+                ":title" => {
+                    if let Some(value) = value.text() {
+                        title = value;
+                    }
                 }
+                ":transport" => {
+                    if let Some(value) = value.text() {
+                        transport = value;
+                    }
+                }
+                ":url" => {
+                    if let Some(value) = value.text() {
+                        url = value;
+                    }
+                }
+                ":prefix" => {
+                    if let Some(value) = value.text() {
+                        prefix = value;
+                    }
+                }
+                ":allow-principals" | ":principals" => {
+                    collect_principal_values(value, &mut allow_principals);
+                }
+                ":bearer-token-env" | ":token-env" => {
+                    bearer_token_env = value.text().filter(|value| !value.trim().is_empty());
+                }
+                ":bearer-token-file" | ":token-file" => {
+                    bearer_token_file = value.text().filter(|value| !value.trim().is_empty());
+                }
+                _ => {}
             }
-            index = cursor.min(text.len());
-        } else {
-            index += offset + ":url".len();
         }
-        if index >= text.len() {
-            break;
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            continue;
+        }
+        if !transport.is_empty()
+            && transport != "http"
+            && transport != "streamable-http"
+        {
+            continue;
+        }
+        if id.trim().is_empty() {
+            id = format!("provider-{}", providers.len() + 1);
+        }
+        providers.push(ExternalMcpProvider {
+            id,
+            title,
+            url,
+            prefix,
+            allow_principals,
+            bearer_token_env,
+            bearer_token_file,
+        });
+    }
+    providers
+}
+
+fn collect_principal_values(expr: &ConfigExpr, out: &mut Vec<String>) {
+    match expr {
+        ConfigExpr::Str(value) | ConfigExpr::Symbol(value) => {
+            for principal in value.split(|ch: char| ch == ',' || ch.is_whitespace()) {
+                let principal = principal.trim();
+                if !principal.is_empty() && !out.iter().any(|seen| seen == principal) {
+                    out.push(principal.to_string());
+                }
+            }
+        }
+        ConfigExpr::List(values) => {
+            for value in values {
+                collect_principal_values(value, out);
+            }
         }
     }
-    urls
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfigExpr {
+    Symbol(String),
+    Str(String),
+    List(Vec<ConfigExpr>),
+}
+
+impl ConfigExpr {
+    fn symbol(&self) -> Option<&str> {
+        match self {
+            ConfigExpr::Symbol(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn text(&self) -> Option<String> {
+        match self {
+            ConfigExpr::Symbol(value) | ConfigExpr::Str(value) => Some(value.clone()),
+            ConfigExpr::List(_) => None,
+        }
+    }
+}
+
+fn parse_config_expr(text: &str, index: &mut usize) -> Option<ConfigExpr> {
+    skip_config_trivia(text, index);
+    let bytes = text.as_bytes();
+    if *index >= bytes.len() {
+        return None;
+    }
+    match bytes[*index] {
+        b'(' => {
+            *index += 1;
+            let mut items = Vec::new();
+            loop {
+                skip_config_trivia(text, index);
+                if *index >= bytes.len() {
+                    return Some(ConfigExpr::List(items));
+                }
+                if bytes[*index] == b')' {
+                    *index += 1;
+                    return Some(ConfigExpr::List(items));
+                }
+                let item = parse_config_expr(text, index)?;
+                items.push(item);
+            }
+        }
+        b')' => {
+            *index += 1;
+            None
+        }
+        b'"' => {
+            *index += 1;
+            let mut value = String::new();
+            let mut escaped = false;
+            while *index < bytes.len() {
+                let ch = bytes[*index] as char;
+                *index += 1;
+                if escaped {
+                    value.push(ch);
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    break;
+                } else {
+                    value.push(ch);
+                }
+            }
+            Some(ConfigExpr::Str(value))
+        }
+        _ => {
+            let start = *index;
+            while *index < bytes.len()
+                && !bytes[*index].is_ascii_whitespace()
+                && !matches!(bytes[*index], b'(' | b')' | b';' | b'"')
+            {
+                *index += 1;
+            }
+            if *index == start {
+                *index += 1;
+                return None;
+            }
+            Some(ConfigExpr::Symbol(text[start..*index].to_string()))
+        }
+    }
+}
+
+fn skip_config_trivia(text: &str, index: &mut usize) {
+    let bytes = text.as_bytes();
+    loop {
+        while *index < bytes.len() && bytes[*index].is_ascii_whitespace() {
+            *index += 1;
+        }
+        if *index < bytes.len() && bytes[*index] == b';' {
+            while *index < bytes.len() && bytes[*index] != b'\n' {
+                *index += 1;
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mcp_provider_acl_prefix_and_token_file() {
+        let providers = config_image_providers(
+            r#"
+            ; comment
+            (mcp-config
+              (:id "beeper")
+              (:title "Beeper Desktop")
+              (:transport "http")
+              (:url "http://100.108.9.93:18895/v0/mcp")
+              (:prefix "beeper__")
+              (:allow-principals "avery@fpl.dev")
+              (:bearer-token-file "/tmp/beeper.token"))
+            "#,
+        );
+        assert_eq!(providers.len(), 1);
+        let provider = &providers[0];
+        assert_eq!(provider.id, "beeper");
+        assert_eq!(provider.url, "http://100.108.9.93:18895/v0/mcp");
+        assert_eq!(provider.prefix, "beeper__");
+        assert_eq!(provider.allow_principals, vec!["avery@fpl.dev"]);
+        assert_eq!(
+            provider.bearer_token_file.as_deref(),
+            Some("/tmp/beeper.token")
+        );
+    }
+
+    #[test]
+    fn accepts_principal_lists_and_rejects_non_http_transport() {
+        let providers = config_image_providers(
+            r#"
+            (mcp-config
+              (:id "a")
+              (:url "https://example.test/mcp")
+              (:allow-principals ("avery@fpl.dev" "other@fpl.dev")))
+            (mcp-config
+              (:id "b")
+              (:transport "stdio")
+              (:url "http://unused.test/mcp"))
+            "#,
+        );
+        assert_eq!(providers.len(), 1);
+        assert_eq!(
+            providers[0].allow_principals,
+            vec!["avery@fpl.dev", "other@fpl.dev"]
+        );
+    }
 }

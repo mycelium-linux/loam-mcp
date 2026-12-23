@@ -56,7 +56,17 @@ struct AuthEntry {
 struct ExternalCatalog {
     fetched_at: Option<Instant>,
     tools: Vec<Value>,
-    endpoints: HashMap<String, String>,
+    routes: HashMap<String, ExternalRoute>,
+}
+
+#[derive(Clone, Debug)]
+struct ExternalRoute {
+    provider_id: String,
+    url: String,
+    upstream_name: String,
+    allow_principals: Vec<String>,
+    bearer_token_env: Option<String>,
+    bearer_token_file: Option<String>,
 }
 
 struct App {
@@ -371,6 +381,15 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
         ),
     };
     drop(permit);
+    // VFS pull-through wraps every serving route (wit-native, dynamic,
+    // peer, external, upstream Node backend): whichever replica served the
+    // local miss, a peer gateway gets a wider lookup before a 404 returns.
+    let response = match tool {
+        Some(name) if method == "tools/call" && is_vfs_pullthrough_tool(name) => {
+            vfs_pull_through(&app, &headers, &request, &request_id, name, &body, response).await
+        }
+        _ => response,
+    };
     enrich_error_response(response, &headers, method, tool, &request_id).await
 }
 
@@ -587,6 +606,21 @@ fn required_scope_for_tool(name: &str) -> &'static str {
         return "mcp:write";
     }
     match name {
+        // Director control ops use the canonical 5-scope catalog the
+        // backend enforces (mycelium-mcp.mjs requiredScopeForTool):
+        // dispatch for send/control, tasks:write for assign. Requiring
+        // mcp:write here made directors_send unreachable for full_admin
+        // mycelium keys, whose catalog has no mcp:write (2026-12-22).
+        "directors_send"
+        | "directors_pause"
+        | "directors_resume"
+        | "directors_capacity"
+        | "directors_scale"
+        | "directors_provision"
+        | "directors_inference_apply"
+        | "directors_inference_rollback"
+        | "directors_inference_probe" => "mcp:dispatch",
+        "directors_assign" => "mcp:tasks:write",
         "agents_create"
         | "agents_create_native"
         | "agents_send"
@@ -1738,19 +1772,24 @@ async fn local_tools_list(app: &Shared, headers: &HeaderMap, request_id: &Value)
             seen.insert(name.to_string());
         }
     }
-    if !header_str(headers, "x-mycelium-principal")
+    let principal = header_str(headers, "x-mycelium-principal")
         .trim()
-        .is_empty()
-        && header_scopes_allow(headers, "mcp:write")
-    {
+        .to_string();
+    if !principal.is_empty() && header_scopes_allow(headers, "mcp:write") {
         match fetch_external_catalog(app, false).await {
             Ok(catalog) => {
-                for tool in catalog.tools {
+                for tool in &catalog.tools {
                     let Some(name) = tool.get("name").and_then(Value::as_str) else {
                         continue;
                     };
-                    if seen.insert(name.to_string()) {
-                        tools.push(tool);
+                    let allowed = catalog
+                        .routes
+                        .get(name)
+                        .is_some_and(|route| {
+                            external_principal_allowed(&route.allow_principals, &principal)
+                        });
+                    if allowed && seen.insert(name.to_string()) {
+                        tools.push(tool.clone());
                     }
                 }
             }
@@ -1778,8 +1817,288 @@ async fn local_tools_list(app: &Shared, headers: &HeaderMap, request_id: &Value)
 async fn local_external_tool_available(app: &Shared, name: &str) -> bool {
     fetch_external_catalog(app, false)
         .await
-        .map(|catalog| catalog.endpoints.contains_key(name))
+        .map(|catalog| catalog.routes.contains_key(name))
         .unwrap_or(false)
+}
+
+
+// ---------------------------------------------------------------------------
+// VFS pull-through on local miss (Avery, 2026-12-22: "it should pull through
+// instead of just erroring; hydration should do a wider lookup before a 404").
+//
+// Desktop VFS roots are per-host replicas. A write lands on the origin that
+// served it; a read routed to a lagging replica used to 404 even though a
+// peer gateway held the entry (reproduced 2026-12-22: onboarding-key files
+// written via agora-one, stat/read/search 404/empty from pris for minutes).
+//
+// On a local miss for a read-only vfs_* tool, ask peer gateways in parallel
+// with the caller's own headers (same principal, same desktop argument), so
+// the peer re-authorizes desktop+principal exactly as a direct call would.
+// Pull-through can therefore never widen scope across desktops/principals:
+// a path that exists only in another desktop still misses everywhere the
+// caller is allowed to look. First peer hit wins and carries provenance;
+// only after every reachable peer misses do we return the typed not_found,
+// now listing peers checked. Unreachable peers degrade the error instead of
+// silently looking like a real 404.
+
+fn is_vfs_pullthrough_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "vfs_stat" | "vfs_read" | "vfs_get" | "vfs_list" | "vfs_search"
+    )
+}
+
+/// True when a local vfs_* response is a miss worth a wider lookup:
+/// a not_found error, an empty search, or an empty list under a prefix.
+fn vfs_local_miss(name: &str, args: &Value, response: &Value) -> bool {
+    if let Some(error) = response.get("error") {
+        let code = error.get("code").and_then(Value::as_i64);
+        let kind = error
+            .get("data")
+            .and_then(|data| data.get("kind"))
+            .and_then(Value::as_str);
+        return code == Some(-32005) || kind == Some("not_found");
+    }
+    let structured = response
+        .get("result")
+        .and_then(|result| result.get("structuredContent"));
+    let Some(structured) = structured else {
+        return false;
+    };
+    match name {
+        "vfs_search" => structured
+            .get("matches")
+            .and_then(Value::as_array)
+            .is_some_and(|matches| matches.is_empty()),
+        "vfs_list" => {
+            let prefix = args
+                .get("prefix")
+                .or_else(|| args.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            !prefix.is_empty()
+                && structured
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .is_some_and(|entries| entries.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// A peer answer counts as a hit only when it is not itself a miss.
+fn vfs_peer_hit(name: &str, args: &Value, response: &Value) -> bool {
+    response.get("result").is_some() && !vfs_local_miss(name, args, response)
+}
+
+fn vfs_pullthrough_timeout() -> Duration {
+    let ms = std::env::var("LOAM_GATEWAY_VFS_PULLTHROUGH_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(20_000)
+        .clamp(1_000, 60_000);
+    Duration::from_millis(ms)
+}
+
+// Circuit breaker: a flapping peer must not serialize every VFS miss into a
+// full deadline wait. Three consecutive failures open the breaker for 60s.
+fn vfs_peer_breaker() -> &'static std::sync::Mutex<HashMap<String, (u32, Option<Instant>)>> {
+    static BREAKER: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, (u32, Option<Instant>)>>,
+    > = std::sync::OnceLock::new();
+    BREAKER.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn vfs_peer_circuit_open(url: &str) -> bool {
+    let breaker = vfs_peer_breaker().lock().expect("breaker lock");
+    breaker
+        .get(url)
+        .and_then(|(_, down_until)| *down_until)
+        .is_some_and(|until| until > Instant::now())
+}
+
+fn vfs_peer_record(url: &str, ok: bool) {
+    let mut breaker = vfs_peer_breaker().lock().expect("breaker lock");
+    let entry = breaker.entry(url.to_string()).or_insert((0, None));
+    if ok {
+        *entry = (0, None);
+    } else {
+        entry.0 += 1;
+        if entry.0 >= 3 {
+            entry.1 = Some(Instant::now() + Duration::from_secs(60));
+            entry.0 = 0;
+        }
+    }
+}
+
+/// Dedupe peer URLs and drop this gateway's own advertised URL: the
+/// static `peer_urls` fallback can contain self, and a hop-guarded
+/// self-call only wastes a round trip and pollutes `peers_checked`.
+fn vfs_pullthrough_peers(peers: Vec<String>, advertise_url: Option<&str>) -> Vec<String> {
+    let self_url = advertise_url.map(|url| url.trim_end_matches('/'));
+    let mut peers: Vec<String> = peers
+        .iter()
+        .map(|url| url.trim_end_matches('/').to_string())
+        .filter(|url| Some(url.as_str()) != self_url)
+        .collect();
+    peers.sort();
+    peers.dedup();
+    peers
+}
+
+async fn vfs_pull_through(
+    app: &Shared,
+    headers: &HeaderMap,
+    request: &Value,
+    request_id: &Value,
+    name: &str,
+    body: &Bytes,
+    local: Response,
+) -> Response {
+    if !is_vfs_pullthrough_tool(name) || header_str(headers, "x-loam-federation-hop") == "1" {
+        return local;
+    }
+    let args = request
+        .get("params")
+        .and_then(|params| params.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let (parts, local_body) = local.into_parts();
+    let bytes = match axum::body::to_bytes(local_body, 16 * 1024 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => return Response::from_parts(parts, axum::body::Body::empty()),
+    };
+    let Ok(local_json) = serde_json::from_slice::<Value>(&bytes) else {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    if !vfs_local_miss(name, &args, &local_json) {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+
+    let mut peers = app.peers.owners(name).await;
+    if peers.is_empty() {
+        peers = app.cfg.peer_urls.clone();
+    }
+    peers = vfs_pullthrough_peers(peers, app.cfg.advertise_url.as_deref());
+    if peers.is_empty() {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+
+    let timeout = vfs_pullthrough_timeout();
+    let mut handles = Vec::new();
+    let mut checked: Vec<String> = Vec::new();
+    let mut skipped_open: Vec<String> = Vec::new();
+    for url in &peers {
+        if vfs_peer_circuit_open(url) {
+            skipped_open.push(url.clone());
+            continue;
+        }
+        checked.push(url.clone());
+        let http = app.http.clone();
+        let url = url.clone();
+        let body = body.clone();
+        let headers = headers.clone();
+        handles.push(tokio::spawn(async move {
+            let mut builder = http
+                .post(format!("{}/mcp", url.trim_end_matches('/')))
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("x-loam-federation-hop", "1")
+                .timeout(timeout)
+                .body(body);
+            builder = forward_headers(builder, &headers);
+            let outcome = match builder.send().await {
+                Ok(response) => match response.bytes().await {
+                    Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+                        .map_err(|error| format!("invalid peer JSON: {error}")),
+                    Err(error) => Err(error.to_string()),
+                },
+                Err(error) => Err(error.to_string()),
+            };
+            (url, outcome)
+        }));
+    }
+
+    let mut unreachable: Vec<String> = Vec::new();
+    for handle in handles {
+        let Ok((url, outcome)) = handle.await else {
+            continue;
+        };
+        match outcome {
+            Ok(mut peer_json) => {
+                vfs_peer_record(&url, true);
+                if vfs_peer_hit(name, &args, &peer_json) {
+                    info!(
+                        tool = name,
+                        peer = %url,
+                        local_origin = %gateway_origin(),
+                        "vfs pull-through hit after local miss"
+                    );
+                    if let Some(structured) = peer_json
+                        .get_mut("result")
+                        .and_then(|result| result.get_mut("structuredContent"))
+                        .and_then(Value::as_object_mut)
+                    {
+                        structured.insert(
+                            "pull_through".into(),
+                            json!({
+                                "served_from_peer": url,
+                                "local_origin": gateway_origin(),
+                                "peers_checked": checked,
+                                "local_miss": true,
+                            }),
+                        );
+                    }
+                    return json_response(StatusCode::OK, peer_json);
+                }
+            }
+            Err(error) => {
+                vfs_peer_record(&url, false);
+                warn!(tool = name, peer = %url, %error, "vfs pull-through peer unreachable");
+                unreachable.push(url);
+            }
+        }
+    }
+
+    // Every reachable peer missed. Return the local typed not_found (or the
+    // empty search/list), enriched so lag is distinguishable from a real
+    // 404: peers checked, peers unreachable, breaker-skipped peers.
+    let mut out = local_json;
+    let degraded = !unreachable.is_empty() || !skipped_open.is_empty();
+    if let Some(error) = out.get_mut("error").and_then(Value::as_object_mut) {
+        let data = error.entry("data".to_string()).or_insert_with(|| json!({}));
+        if !data.is_object() {
+            *data = json!({});
+        }
+        if let Some(data) = data.as_object_mut() {
+            data.insert("peers_checked".into(), json!(checked));
+            data.insert("peers_unreachable".into(), json!(unreachable));
+            data.insert("peers_circuit_open".into(), json!(skipped_open));
+            data.insert("pull_through".into(), json!(true));
+            data.insert("degraded".into(), json!(degraded));
+            if degraded {
+                data.insert("retryable".into(), json!(true));
+            }
+        }
+    } else if let Some(structured) = out
+        .get_mut("result")
+        .and_then(|result| result.get_mut("structuredContent"))
+        .and_then(Value::as_object_mut)
+    {
+        structured.insert(
+            "pull_through".into(),
+            json!({
+                "local_miss": true,
+                "peers_checked": checked,
+                "peers_unreachable": unreachable,
+                "peers_circuit_open": skipped_open,
+                "degraded": degraded,
+            }),
+        );
+    }
+    let _ = request_id;
+    json_response(parts.status, out)
 }
 
 async fn peer_tool_call(
@@ -3054,17 +3373,54 @@ fn merge_wit_catalog(app: &Shared, headers: &HeaderMap, bytes: &Bytes) -> Vec<u8
     serde_json::to_vec(&value).unwrap_or_else(|_| bytes.to_vec())
 }
 
+fn external_principal_allowed(allow: &[String], principal: &str) -> bool {
+    allow.is_empty()
+        || allow
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(principal.trim()))
+}
+
+fn external_bearer_token(
+    env_name: Option<&str>,
+    file_path: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(path) = file_path {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|error| format!("credential file {path}: {error}"))?;
+        let token = raw.trim();
+        if token.is_empty() {
+            return Err(format!("credential file {path} is empty"));
+        }
+        return Ok(Some(token.to_string()));
+    }
+    if let Some(name) = env_name {
+        let raw = std::env::var(name)
+            .map_err(|_| format!("credential env {name} is not set"))?;
+        let token = raw.trim();
+        if token.is_empty() {
+            return Err(format!("credential env {name} is empty"));
+        }
+        return Ok(Some(token.to_string()));
+    }
+    Ok(None)
+}
+
 async fn post_external_mcp(
     http: &reqwest::Client,
     url: &str,
+    bearer_token: Option<&str>,
     payload: &Value,
 ) -> Result<Value, String> {
-    let response = http
+    let mut request = http
         .post(url)
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
         .header("mcp-session-id", "loam-gateway-external")
-        .json(payload)
+        .json(payload);
+    if let Some(token) = bearer_token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let response = request
         .send()
         .await
         .map_err(|error| error.to_string())?;
@@ -3104,7 +3460,7 @@ async fn post_external_mcp(
 }
 
 async fn fetch_external_catalog(app: &Shared, force: bool) -> Result<ExternalCatalog, String> {
-    if app.cfg.external_mcp_urls.is_empty() {
+    if app.cfg.external_mcp_providers.is_empty() {
         return Ok(ExternalCatalog::default());
     }
     if !force {
@@ -3124,32 +3480,60 @@ async fn fetch_external_catalog(app: &Shared, force: bool) -> Result<ExternalCat
     let mut out = ExternalCatalog {
         fetched_at: Some(Instant::now()),
         tools: Vec::new(),
-        endpoints: HashMap::new(),
+        routes: HashMap::new(),
     };
     let mut errors = Vec::new();
-    for url in &app.cfg.external_mcp_urls {
-        match post_external_mcp(&app.http, url, &request).await {
+    for provider in &app.cfg.external_mcp_providers {
+        let token = match external_bearer_token(
+            provider.bearer_token_env.as_deref(),
+            provider.bearer_token_file.as_deref(),
+        ) {
+            Ok(token) => token,
+            Err(error) => {
+                errors.push(format!("{}: {error}", provider.id));
+                continue;
+            }
+        };
+        match post_external_mcp(&app.http, &provider.url, token.as_deref(), &request).await {
             Ok(value) => {
                 let Some(tools) = value
                     .get("result")
                     .and_then(|result| result.get("tools"))
                     .and_then(Value::as_array)
                 else {
-                    errors.push(format!("{url}: tools/list returned no tools array"));
+                    errors.push(format!(
+                        "{}: tools/list returned no tools array",
+                        provider.id
+                    ));
                     continue;
                 };
                 for tool in tools {
-                    let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                    let Some(upstream_name) = tool.get("name").and_then(Value::as_str) else {
                         continue;
                     };
-                    if out.endpoints.contains_key(name) {
+                    let exposed_name = format!("{}{}", provider.prefix, upstream_name);
+                    if out.routes.contains_key(&exposed_name) {
                         continue;
                     }
-                    out.endpoints.insert(name.to_string(), url.clone());
-                    out.tools.push(tool.clone());
+                    let mut exposed_tool = tool.clone();
+                    if let Some(object) = exposed_tool.as_object_mut() {
+                        object.insert("name".into(), Value::String(exposed_name.clone()));
+                    }
+                    out.routes.insert(
+                        exposed_name,
+                        ExternalRoute {
+                            provider_id: provider.id.clone(),
+                            url: provider.url.clone(),
+                            upstream_name: upstream_name.to_string(),
+                            allow_principals: provider.allow_principals.clone(),
+                            bearer_token_env: provider.bearer_token_env.clone(),
+                            bearer_token_file: provider.bearer_token_file.clone(),
+                        },
+                    );
+                    out.tools.push(exposed_tool);
                 }
             }
-            Err(error) => errors.push(format!("{url}: {error}")),
+            Err(error) => errors.push(format!("{}: {error}", provider.id)),
         }
     }
     if out.tools.is_empty() && !errors.is_empty() {
@@ -3170,24 +3554,24 @@ async fn external_tool_call(
     if let Err(response) = authorize_local(headers, name) {
         return response;
     }
-    let mut endpoint = app
+    let mut route = app
         .external_catalog
         .lock()
         .await
-        .endpoints
+        .routes
         .get(name)
         .cloned();
-    if endpoint.is_none() {
+    if route.is_none() {
         if let Ok(catalog) = fetch_external_catalog(app, false).await {
-            endpoint = catalog.endpoints.get(name).cloned();
+            route = catalog.routes.get(name).cloned();
         }
     }
-    if endpoint.is_none() {
+    if route.is_none() {
         if let Ok(catalog) = fetch_external_catalog(app, true).await {
-            endpoint = catalog.endpoints.get(name).cloned();
+            route = catalog.routes.get(name).cloned();
         }
     }
-    let Some(url) = endpoint else {
+    let Some(route) = route else {
         return json_response(
             StatusCode::OK,
             rpc_error(
@@ -3199,7 +3583,51 @@ async fn external_tool_call(
             ),
         );
     };
-    match post_external_mcp(&app.http, &url, request).await {
+    let principal = header_str(headers, "x-mycelium-principal").trim();
+    if !external_principal_allowed(&route.allow_principals, principal) {
+        return json_response(
+            StatusCode::OK,
+            rpc_error(
+                request_id.clone(),
+                -32003,
+                "tool is not authorized for this principal",
+                Some(json!({"tool": name, "provider": route.provider_id})),
+                Some("authorization"),
+            ),
+        );
+    }
+    let token = match external_bearer_token(
+        route.bearer_token_env.as_deref(),
+        route.bearer_token_file.as_deref(),
+    ) {
+        Ok(token) => token,
+        Err(error) => {
+            warn!(%error, tool = name, provider = %route.provider_id, "external MCP credential unavailable");
+            return json_response(
+                StatusCode::BAD_GATEWAY,
+                rpc_error(
+                    request_id.clone(),
+                    -32011,
+                    format!("external MCP credential unavailable: {error}"),
+                    Some(json!({
+                        "kind": "dependency_unavailable",
+                        "retryable": false,
+                        "tool": name,
+                        "provider": route.provider_id
+                    })),
+                    Some("dependency_unavailable"),
+                ),
+            );
+        }
+    };
+    let mut upstream_request = request.clone();
+    if let Some(params) = upstream_request
+        .get_mut("params")
+        .and_then(Value::as_object_mut)
+    {
+        params.insert("name".into(), Value::String(route.upstream_name.clone()));
+    }
+    match post_external_mcp(&app.http, &route.url, token.as_deref(), &upstream_request).await {
         Ok(value) => {
             let mut response = json_response(StatusCode::OK, value);
             response.headers_mut().insert(
@@ -3209,7 +3637,7 @@ async fn external_tool_call(
             response
         }
         Err(error) => {
-            warn!(%error, tool = name, upstream = %url, "external MCP call failed");
+            warn!(%error, tool = name, provider = %route.provider_id, upstream = %route.url, "external MCP call failed");
             json_response(
                 StatusCode::BAD_GATEWAY,
                 rpc_error(
@@ -3222,7 +3650,8 @@ async fn external_tool_call(
                         "outcome_unknown": true,
                         "upstream_status": 502,
                         "tool": name,
-                        "upstream": url
+                        "provider": route.provider_id,
+                        "upstream": route.url
                     })),
                     Some("dependency_unavailable"),
                 ),
@@ -3802,7 +4231,6 @@ async fn metrics(State(app): State<Shared>) -> Response {
     response
 }
 
-
 #[cfg(test)]
 mod upstream_routing_tests {
     use super::*;
@@ -3895,5 +4323,70 @@ mod upstream_routing_tests {
         assert_eq!(data["retryable"], false);
         assert!(data["cause"].as_str().unwrap().contains("federation"));
         assert!(data["remediation"].as_str().unwrap().contains("tools/list"));
+    }
+
+    #[test]
+    fn vfs_local_miss_detects_not_found_and_empty_search() {
+        let args = json!({"desktop": "mycelium", "path": "projects/x/README.md"});
+        let not_found = json!({"error": {"code": -32005, "data": {"kind": "not_found"}}});
+        assert!(vfs_local_miss("vfs_stat", &args, &not_found));
+        let hit = json!({"result": {"structuredContent": {"content_id": "blake3:abc"}}});
+        assert!(!vfs_local_miss("vfs_stat", &args, &hit));
+        assert!(vfs_peer_hit("vfs_stat", &args, &hit));
+        assert!(!vfs_peer_hit("vfs_stat", &args, &not_found));
+
+        let empty_search = json!({"result": {"structuredContent": {"matches": []}}});
+        assert!(vfs_local_miss("vfs_search", &args, &empty_search));
+        let found_search =
+            json!({"result": {"structuredContent": {"matches": [{"path": "a"}]}}});
+        assert!(!vfs_local_miss("vfs_search", &args, &found_search));
+
+        // Empty list only pulls through under a named prefix; a legitimately
+        // empty desktop root must not fan out to every peer.
+        let empty_list = json!({"result": {"structuredContent": {"entries": []}}});
+        assert!(vfs_local_miss(
+            "vfs_list",
+            &json!({"prefix": "projects/x"}),
+            &empty_list
+        ));
+        assert!(!vfs_local_miss("vfs_list", &json!({}), &empty_list));
+
+        // Authorization/validation errors are not misses: no wider lookup,
+        // so pull-through can never leak across desktops or principals.
+        let denied = json!({"error": {"code": -32003, "data": {"kind": "authorization"}}});
+        assert!(!vfs_local_miss("vfs_stat", &args, &denied));
+        assert!(is_vfs_pullthrough_tool("vfs_read"));
+        assert!(!is_vfs_pullthrough_tool("vfs_write"));
+    }
+
+    #[test]
+    fn vfs_pullthrough_peers_filters_self_and_dedupes() {
+        let peers = vec![
+            "http://100.80.85.86:18805".to_string(),
+            "http://100.74.130.83:18805/".to_string(),
+            "http://100.74.130.83:18805".to_string(),
+        ];
+        assert_eq!(
+            vfs_pullthrough_peers(peers, Some("http://100.80.85.86:18805/")),
+            vec!["http://100.74.130.83:18805".to_string()]
+        );
+    }
+}
+
+#[cfg(test)]
+mod external_acl_tests {
+    use super::external_principal_allowed;
+
+    #[test]
+    fn empty_allowlist_allows_any_principal() {
+        assert!(external_principal_allowed(&[], "avery@fpl.dev"));
+    }
+
+    #[test]
+    fn allowlist_is_exact_and_case_insensitive() {
+        let allow = vec!["avery@fpl.dev".to_string()];
+        assert!(external_principal_allowed(&allow, "avery@fpl.dev"));
+        assert!(external_principal_allowed(&allow, "AVERY@FPL.DEV"));
+        assert!(!external_principal_allowed(&allow, "other@fpl.dev"));
     }
 }
