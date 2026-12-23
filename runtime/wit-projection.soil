@@ -664,7 +664,10 @@
                             (w/safe-path (field args :path)))))
                   (if (w/vfs-error? path0)
                       path0
-                      (let ((res (w/vfs-stat-value ctx desktop path0)))
+                      (if (not (nil? (field args :version)))
+                          (w/vfs-read-version ctx desktop args path0
+                            (w/to-number (field args :version) 0))
+                          (let ((res (w/vfs-stat-value ctx desktop path0)))
                         (if (not (nil? (field res :problem)))
                             (field res :problem)
                             (if (not (field res :found))
@@ -792,6 +795,7 @@
                                                                     (list :name (w/last-segment path0))
                                                                     (list :mimeType mime)
                                                                     (list :size size)))))))))))))))))))))))))))
+)
 
 (defun w/head (text n)
   (string-join (take n (string-chars (str text))) ""))
@@ -2445,52 +2449,66 @@
                                 (list :content_id nil)
                                 (list :status "created")))))))))))
 
+;; Inline write honoring mode/expected_content_id/message from args:
+;; create (default) refuses an existing path; replace CAS-writes over the
+;; named head via put --base; replace on an absent path creates v1.
 (defun w/vfs-create-b64 (ctx desktop args b64 media-type)
-  (let ((path (w/safe-path (field args :path))))
-    (if (w/err? path)
-        path
-        (let ((existing (w/vfs-stat-value ctx desktop path)))
-          (if (and (not (w/err? existing)) (field existing :found))
-              (let ((stat (field existing :value)))
-                (w/err -32009 "artifact already exists; create-only writes do not overwrite"
-                  (list (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
-                        (list :desktop (field desktop :id)) (list :path path)
-                        (list :content_id (field stat :content_id)) (list :existing stat))
-                  "conflict" #f))
-              (let ((bin (w/env ctx :vfs_bin "fungos-vfs"))
-                    (root (field desktop :root))
-                    (actor (str "mcp:" (w/principal ctx))))
-                (let ((r (w/exec (str "mkdir -p \"$HOME/.cache/mcp-tmp\" && tmp=$(mktemp \"$HOME/.cache/mcp-tmp/put.XXXXXX\") && trap 'rm -f \"$tmp\"' EXIT; "
-                                        "printf '%s' " (w/sh-quote b64) " | base64 -d > \"$tmp\" || exit 11; "
-                                        "sz=$(wc -c < \"$tmp\"); "
-                                        "if [ \"$sz\" -gt 8388608 ]; then echo TOO_LARGE:$sz; exit 12; fi; "
-                                        (w/sh-quote bin) " --root " (w/sh-quote root)
-                                        " put \"$tmp\" " (w/sh-quote path)
-                                        " --media-type " (w/sh-quote media-type)
-                                        " --actor " (w/sh-quote actor) " 2>&1"))))
-                  (if (not (field r :ok))
-                      (let ((out (w/trim (str (field r :stderr) (field r :stdout)))))
-                        (if (string-contains? out "TOO_LARGE:")
-                            (w/unavailable "artifact is too large for an inline write"
-                              (list (list :limit 8388608) (list :detail out)))
-                            (w/unavailable "VFS write failed"
-                              (list (list :desktop (field desktop :id)) (list :path path)
-                                    (list :detail (w/tail out 500))))))
-                      (let ((receipt (w/json-or-nil (w/trim (field r :stdout)))))
-                        (let ((after (w/vfs-stat-value ctx desktop path)))
-                          (let ((stat (if (and (not (w/err? after)) (field after :found)) (field after :value) nil)))
-                            (list
-                              (list :provider "vfs")
-                              (list :status "created")
-                              (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
-                              (list :desktop (field desktop :id))
-                              (list :path path)
-                              (list :content_id (if (nil? receipt) (if (nil? stat) nil (field stat :content_id)) (field receipt :content_id)))
-                              (list :receipt (if (nil? receipt) nil (w/jassoc :desktop (field desktop :id) (w/jassoc :actor actor receipt))))
-                              (list :provenance (list (list :principal (w/principal ctx))
-                                                      (list :desktop (field desktop :id))
-                                                      (list :image "mycelium-mcp")
-                                                      (list :at (w/now-iso)))))))))))))))) 
+  (let ((path (w/safe-path (field args :path)))
+        (opts (w/vfs-write-opts args)))
+    (cond
+      ((w/err? path) path)
+      ((w/err? opts) opts)
+      (else
+       (let ((existing (w/vfs-stat-value ctx desktop path)))
+         (let ((bad (w/vfs-head-check desktop path existing opts
+                      "artifact already exists; create-only writes do not overwrite")))
+           (if (not (nil? bad))
+               bad
+               (let ((bin (w/env ctx :vfs_bin "fungos-vfs"))
+                     (root (field desktop :root))
+                     (actor (str "mcp:" (w/principal ctx)))
+                     (prev (w/vfs-prev-cid existing)))
+                 (let ((r (w/exec (str "mkdir -p \"$HOME/.cache/mcp-tmp\" && tmp=$(mktemp \"$HOME/.cache/mcp-tmp/put.XXXXXX\") && trap 'rm -f \"$tmp\"' EXIT; "
+                                       "printf '%s' " (w/sh-quote b64) " | base64 -d > \"$tmp\" || exit 11; "
+                                       "sz=$(wc -c < \"$tmp\"); "
+                                       "if [ \"$sz\" -gt 8388608 ]; then echo TOO_LARGE:$sz; exit 12; fi; "
+                                       (w/sh-quote bin) " --root " (w/sh-quote root)
+                                       " put \"$tmp\" " (w/sh-quote path)
+                                       (w/vfs-base-arg existing opts)
+                                       " --media-type " (w/sh-quote media-type)
+                                       " --actor " (w/sh-quote actor) " 2>&1"))))
+                   (if (not (field r :ok))
+                       (let ((out (w/trim (str (field r :stderr) (field r :stdout)))))
+                         (if (string-contains? out "TOO_LARGE:")
+                             (w/unavailable "artifact is too large for an inline write"
+                               (list (list :limit 8388608) (list :detail out)))
+                             (w/vfs-put-failure ctx desktop path opts out
+                               "VFS write failed")))
+                       (let ((receipt (w/json-or-nil (w/trim (field r :stdout)))))
+                         (let ((after (w/vfs-stat-value ctx desktop path)))
+                           (let ((stat (if (and (not (w/err? after)) (field after :found))
+                                           (field after :value) nil)))
+                             (list
+                               (list :provider "vfs")
+                               (list :status (if (nil? prev) "created" "replaced"))
+                               (list :mode (field opts :mode))
+                               (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
+                               (list :desktop (field desktop :id))
+                               (list :path path)
+                               (list :content_id (if (nil? receipt)
+                                                     (if (nil? stat) nil (field stat :content_id))
+                                                     (field receipt :content_id)))
+                               (list :version (if (nil? stat) nil (field stat :version)))
+                               (list :previous_content_id prev)
+                               (list :message (field opts :message))
+                               (list :message_persisted #f)
+                               (list :receipt (if (nil? receipt) nil
+                                                  (w/jassoc :desktop (field desktop :id)
+                                                    (w/jassoc :actor actor receipt))))
+                               (list :provenance (list (list :principal (w/principal ctx))
+                                                       (list :desktop (field desktop :id))
+                                                       (list :image "mycelium-mcp")
+                                                       (list :at (w/now-iso))))))))))))))))))
 
 (defun w/base64-encode-text (text)
   (let ((r (w/exec (str "printf '%s' " (w/sh-quote (str text)) " | base64 | tr -d '\\n'"))))
@@ -2510,10 +2528,13 @@
   (let ((desktop (w/vfs-desktop ctx args)))
     (if (w/err? desktop)
         desktop
-        (let ((raw (if (nil? (field args :content_base64)) "" (str (field args :content_base64)))))
-          (if (= raw "")
-              (w/invalid "content_base64 is required" nil)
-              (let ((approx (w/to-number (w/trim (let ((r (w/exec (str "printf '%s' " (w/sh-quote raw) " | base64 -d 2>/dev/null | wc -c")))) (if (field r :ok) (field r :stdout) "0"))) 0)))
+        (let ((raw (if (nil? (field args :content_base64)) "" (str (field args :content_base64))))
+              (opts (w/vfs-write-opts args)))
+          (cond
+            ((= raw "") (w/invalid "content_base64 is required" nil))
+            ((w/err? opts) opts)
+            (else
+             (let ((approx (w/to-number (w/trim (let ((r (w/exec (str "printf '%s' " (w/sh-quote raw) " | base64 -d 2>/dev/null | wc -c")))) (if (field r :ok) (field r :stdout) "0"))) 0)))
                 (if (> approx 8388608)
                     (let ((path (w/safe-path (field args :path))))
                       (if (w/err? path)
@@ -2523,6 +2544,7 @@
                             (list :desktop (field desktop :id))
                             (list :status "upload_required")
                             (list :mode "staged")
+                            (list :write_mode (field opts :mode))
                             (list :limit 8388608)
                             (list :size approx)
                             (list :chunk_size 65536)
@@ -2531,12 +2553,20 @@
                                                (list :status "vfs_upload_status") (list :finalize "vfs_upload_finalize")
                                                (list :abort "vfs_upload_abort")))
                             (list :next (list (list :tool "vfs_upload_begin")
-                                              (list :arguments (list (list :desktop (field desktop :id))
-                                                                     (list :path path)
-                                                                     (list :media_type (w/arg-string args :media_type (w/guess-mime path)))
-                                                                     (list :size approx))))))))
+                                              (list :arguments
+                                                (let ((base-args (list (list :desktop (field desktop :id))
+                                                                       (list :path path)
+                                                                       (list :media_type (w/arg-string args :media_type (w/guess-mime path)))
+                                                                       (list :size approx)
+                                                                       (list :mode (field opts :mode)))))
+                                                  (let ((with-expected (if (nil? (field opts :expected_content_id))
+                                                                           base-args
+                                                                           (w/jassoc :expected_content_id (field opts :expected_content_id) base-args))))
+                                                    (if (nil? (field opts :message))
+                                                        with-expected
+                                                        (w/jassoc :message (field opts :message) with-expected))))))))))
                     (let ((media (w/arg-string args :media_type (w/guess-mime (w/arg-string args :path "")))))
-                      (w/vfs-create-b64 ctx desktop args raw media))))))))) 
+                      (w/vfs-create-b64 ctx desktop args raw media))))))))))
 
 ;;; staged uploads
 
@@ -2578,15 +2608,18 @@
         (let ((path (w/safe-path (field args :path))))
           (if (w/err? path)
               path
-              (let ((size (w/to-number (field args :size) nil)))
+              (let ((size (w/to-number (field args :size) nil))
+                    (opts (w/vfs-write-opts args)))
                 (cond
+                  ((w/err? opts) opts)
                   ((or (nil? size) (< size 0)) (w/invalid "size must be a non-negative integer byte count" nil))
                   ((> size 67108864) (w/unavailable "artifact exceeds the staged upload quota" (list (list :size size) (list :limit 67108864))))
                   (else
                    (let ((existing (w/vfs-stat-value ctx desktop path)))
-                     (if (and (not (w/err? existing)) (field existing :found))
-                         (w/err -32009 "artifact already exists; staged uploads do not overwrite"
-                           (list (list :desktop (field desktop :id)) (list :path path)) "conflict" #f)
+                     (let ((bad (w/vfs-head-check desktop path existing opts
+                                  "artifact already exists; staged uploads do not overwrite")))
+                     (if (not (nil? bad))
+                         bad
                          (let ((id (w/trim (let ((r (w/exec "cat /proc/sys/kernel/random/uuid"))) (if (field r :ok) (field r :stdout) "")))))
                            (let ((now (w/now-ms))
                                  (media (w/arg-string args :media_type (w/guess-mime path)))
@@ -2603,6 +2636,9 @@
                                                (list :media_type media)
                                                (list :size size)
                                                (list :expected_sha256 sha)
+                                               (list :mode (field opts :mode))
+                                               (list :expected_content_id (field opts :expected_content_id))
+                                               (list :message (field opts :message))
                                                (list :state "staging")
                                                (list :created_at_ms now)
                                                (list :expires_at_ms (+ now 3600000))
@@ -2617,7 +2653,10 @@
                                            (list :media_type media) (list :size size)
                                            (list :chunk_size 65536) (list :max_bytes 67108864)
                                            (list :expected_sha256 sha) (list :received 0) (list :next_offset 0)
-                                           (list :expires_at (w/now-iso)))))))))))))))))))
+                                           (list :mode (field opts :mode))
+                                           (list :expected_content_id (field opts :expected_content_id))
+                                           (list :message (field opts :message))
+                                           (list :expires_at (w/now-iso))))))))))))))))))))
 (defun w/vfs-upload-chunk (ctx args)
   (let ((desktop (w/vfs-desktop ctx args)))
     (if (w/err? desktop)
@@ -2681,7 +2720,36 @@
                                 (list :chunk_size 65536) (list :expected_sha256 (field meta :expected_sha256))
                                 (list :received received) (list :next_offset received)
                                 (list :remaining (w/max 0 (- (w/to-number (field meta :size) 0) received)))
+                                (list :mode (w/arg-string meta :mode "create"))
+                                (list :expected_content_id (field meta :expected_content_id))
+                                (list :message (field meta :message))
                                 (list :complete (= received (w/to-number (field meta :size) 0)))))))))))))))
+(defun w/upload-opts (meta args)
+  (let ((meta-mode (w/arg-string meta :mode "create"))
+        (meta-expected (w/opt-str meta :expected_content_id))
+        (meta-message (w/opt-str meta :message))
+        (arg-opts (w/vfs-write-opts args)))
+    (cond
+      ((w/err? arg-opts) arg-opts)
+      ((and (not (nil? (w/opt-str args :mode)))
+            (not (= (field arg-opts :mode) meta-mode)))
+       (w/err -32009 "mode does not match the staged upload"
+         (list (list :mode (field arg-opts :mode)) (list :staged_mode meta-mode))
+         "conflict" #f))
+      ((and (not (nil? (field arg-opts :expected_content_id)))
+            (not (= (field arg-opts :expected_content_id)
+                    (if (nil? meta-expected) "" meta-expected))))
+       (w/err -32009 "expected_content_id does not match the staged upload"
+         (list (list :expected_content_id (field arg-opts :expected_content_id))
+               (list :staged_expected_content_id meta-expected))
+         "conflict" #f))
+      (else
+       (list (list :mode meta-mode)
+             (list :expected_content_id meta-expected)
+             (list :message (if (nil? meta-message)
+                                (field arg-opts :message)
+                                meta-message)))))))
+
 (defun w/vfs-upload-finalize (ctx args)
   (let ((desktop (w/vfs-desktop ctx args)))
     (if (w/err? desktop)
@@ -2712,20 +2780,32 @@
                                                     (list (list :upload_id id) (list :expected_sha256 expected-sha) (list :actual_sha256 actual))
                                                     "conflict" #f)
                                                   (let ((existing (w/vfs-stat-value ctx desktop (str (field meta :path)))))
-                                                    (if (and (not (w/err? existing)) (field existing :found))
-                                                        (w/err -32009 "artifact already exists; staged finalize does not overwrite"
-                                                          (list (list :desktop (field desktop :id)) (list :path (field meta :path))) "conflict" #f)
+                                                    (let ((opts (w/upload-opts meta args)))
+                                                      (let ((bad (if (w/err? opts)
+                                                                     opts
+                                                                     (w/vfs-head-check desktop (str (field meta :path)) existing opts
+                                                                       "artifact already exists; staged finalize does not overwrite"))))
+                                                        (if (not (nil? bad))
+                                                            bad
                                                         (let ((put-r (w/vfs-run ctx desktop (str "put " (w/sh-quote data) " " (w/sh-quote (str (field meta :path)))
+                                                                                                  (w/vfs-base-arg existing opts)
                                                                                                   " --media-type " (w/sh-quote (str (field meta :media_type)))
-                                                                                                  " --actor " (w/sh-quote (str "mcp:" (w/principal ctx))))))))
+                                                                                                  " --actor " (w/sh-quote (str "mcp:" (w/principal ctx)))))))
                                                           (if (not (field put-r :ok))
-                                                              (w/unavailable "VFS staged finalize failed"
-                                                                (list (list :desktop (field desktop :id)) (list :path (field meta :path))
-                                                                      (list :detail (w/tail (str (field put-r :stderr) (field put-r :stdout)) 500))))
-                                                              (let ((receipt (w/json-or-nil (w/trim (field put-r :stdout)))))
+                                                              (w/vfs-put-failure ctx desktop (str (field meta :path)) opts
+                                                                (w/trim (str (field put-r :stderr) (field put-r :stdout)))
+                                                                "VFS staged finalize failed")
+                                                              (let ((receipt (w/json-or-nil (w/trim (field put-r :stdout))))
+                                                                    (after (w/vfs-stat-value ctx desktop (str (field meta :path)))))
                                                                 (let ((value (list
                                                                                (list :provider "vfs")
-                                                                               (list :status "created")
+                                                                               (list :status (if (nil? (w/vfs-prev-cid existing)) "created" "replaced"))
+                                                                               (list :mode (field opts :mode))
+                                                                               (list :version (if (and (not (w/err? after)) (field after :found))
+                                                                                                  (field (field after :value) :version) nil))
+                                                                               (list :previous_content_id (w/vfs-prev-cid existing))
+                                                                               (list :message (field opts :message))
+                                                                               (list :message_persisted #f)
                                                                                (list :upload_id id)
                                                                                (list :vfs_ref (str "vfs://" (field desktop :id) "/" (field meta :path)))
                                                                                (list :desktop (field desktop :id))
@@ -2744,7 +2824,7 @@
                                                                                               (w/jassoc :committed_at_ms (w/now-ms) meta)))))
                                                                     (w/exec (str "printf '%s' " (w/sh-quote (json-encode new-meta)) " > " (w/sh-quote (w/upload-meta-path ctx id))
                                                                                  " && rm -f " (w/sh-quote data)))
-                                                                    value)))))))))))))))))))))))) 
+                                                                    value)))))))))))))))))))))))))))
 
 (defun w/vfs-upload-abort (ctx args)
   (let ((desktop (w/vfs-desktop ctx args)))
@@ -2761,6 +2841,443 @@
                           (let ((released (w/to-number (w/trim (field size-r :stdout)) 0)))
                             (w/exec (str "rm -f " (w/sh-quote data) " " (w/sh-quote (w/upload-meta-path ctx id))))
                             (list (list :provider "vfs") (list :status "aborted") (list :upload_id id) (list :released_bytes released)))))))))))))
+
+;;; VFS replace + history over the versioned fungos-vfs store
+;;;
+;;; The store is already versioned: `put --base <blake3 CID>` is a CAS write,
+;;; `history <path> --json` returns [{version, content_id, size,
+;;; created_at_ms, actor, origin}], and `stat` shows the head version. The
+;;; create-only rule was only this projection. Write tools accept
+;;; mode:"create" (default, back-compatible) or mode:"replace" with
+;;; expected_content_id naming the current head; the CAS is checked here
+;;; against stat and again by the store via --base. An optional message is
+;;; accepted and echoed in receipts, but the store has no message field, so
+;;; it is NOT persisted (message_persisted:false, history message:null)
+;;; until fungos-vfs grows one.
+
+(defun w/vfs-write-opts (args)
+  (let ((mode (w/opt-str args :mode))
+        (expected (w/opt-str args :expected_content_id))
+        (message (w/opt-str args :message)))
+    (cond
+      ((and (not (nil? mode)) (not (= mode "create")) (not (= mode "replace")))
+       (w/invalid "mode must be create or replace" (list (list :mode mode))))
+      ((and (not (nil? expected)) (not (w/cid-valid? (w/lower expected))))
+       (w/invalid "expected_content_id must be blake3:<64 hex>"
+         (list (list :expected_content_id expected))))
+      ((and (not (nil? message)) (> (length (string-chars message)) 1024))
+       (w/invalid "message is bounded to 1024 characters" nil))
+      (else
+       (list (list :mode (if (nil? mode) "create" mode))
+             (list :expected_content_id (if (nil? expected) nil (w/lower expected)))
+             (list :message message))))))
+
+(defun w/vfs-cas-conflict (desktop path expected stat)
+  (w/err -32009 "content conflict; expected_content_id does not match the current head"
+    (list (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
+          (list :desktop (field desktop :id)) (list :path path)
+          (list :expected_content_id expected)
+          (list :current_content_id (if (nil? stat) nil (field stat :content_id)))
+          (list :current_version (if (nil? stat) nil (field stat :version)))
+          (list :head stat) (list :existing stat))
+    "conflict" #f))
+
+;; nil when the write may proceed, else a typed error. Create on an existing
+;; path keeps the historical refusal; replace on an existing path requires
+;; expected_content_id == head; replace on an absent path creates v1 (and
+;; must not name an expected head that is not there).
+(defun w/vfs-head-check (desktop path existing opts create-message)
+  (let ((mode (field opts :mode))
+        (expected (field opts :expected_content_id))
+        (found (and (not (w/err? existing)) (field existing :found))))
+    (let ((stat (if found (field existing :value) nil)))
+      (cond
+        ((not (nil? (field existing :problem))) (field existing :problem))
+        ((and found (= mode "create"))
+         (w/err -32009 create-message
+           (list (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
+                 (list :desktop (field desktop :id)) (list :path path)
+                 (list :content_id (field stat :content_id))
+                 (list :current_content_id (field stat :content_id))
+                 (list :current_version (field stat :version))
+                 (list :head stat) (list :existing stat))
+           "conflict" #f))
+        ((and found (nil? expected))
+         (w/vfs-cas-conflict desktop path nil stat))
+        ((and found (not (= expected (str (field stat :content_id)))))
+         (w/vfs-cas-conflict desktop path expected stat))
+        ((and (not found) (not (nil? expected)))
+         (w/vfs-cas-conflict desktop path expected nil))
+        (else nil)))))
+
+(defun w/vfs-base-arg (existing opts)
+  (if (and (= (field opts :mode) "replace")
+           (not (w/err? existing)) (field existing :found))
+      (str " --base " (w/sh-quote (field opts :expected_content_id)))
+      ""))
+
+(defun w/vfs-prev-cid (existing)
+  (if (and (not (w/err? existing)) (field existing :found))
+      (field (field existing :value) :content_id)
+      nil))
+
+(defun w/vfs-put-conflict? (out)
+  (let ((text (w/lower out)))
+    (or (string-contains? text "conflict")
+        (string-contains? text "stale")
+        (string-contains? text "base mismatch")
+        (string-contains? text "version mismatch"))))
+
+;; Map a failed put: a store CAS refusal becomes the typed -32009 with the
+;; fresh head; anything else stays unavailable.
+(defun w/vfs-put-failure (ctx desktop path opts out fallback-message)
+  (if (w/vfs-put-conflict? out)
+      (let ((fresh (w/vfs-stat-value ctx desktop path)))
+        (w/vfs-cas-conflict desktop path (field opts :expected_content_id)
+          (if (and (not (w/err? fresh)) (field fresh :found))
+              (field fresh :value)
+              nil)))
+      (w/unavailable fallback-message
+        (list (list :desktop (field desktop :id)) (list :path path)
+              (list :detail (w/tail out 500))))))
+
+(defun w/vfs-row-version (row)
+  (w/to-number (field row :version) 0))
+
+(defun w/vfs-insert-history (row sorted)
+  (cond
+    ((nil? sorted) (list row))
+    ((>= (w/vfs-row-version row) (w/vfs-row-version (first sorted)))
+     (cons row sorted))
+    (else (cons (first sorted) (w/vfs-insert-history row (rest sorted))))))
+
+(defun w/vfs-sort-history (rows)
+  (if (nil? rows)
+      (list)
+      (w/vfs-insert-history (first rows) (w/vfs-sort-history (rest rows)))))
+
+;; Newest-first history rows, or a typed error.
+(defun w/vfs-history-rows (ctx desktop path)
+  (let ((r (w/vfs-run ctx desktop (str "history " (w/sh-quote path) " --json"))))
+    (if (field r :ok)
+        (let ((rows (w/json-or-nil (w/trim (field r :stdout)))))
+          (if (nil? rows)
+              (w/unavailable "VFS history returned invalid JSON"
+                (list (list :desktop (field desktop :id)) (list :path path)))
+              (w/vfs-sort-history (w/vec rows))))
+        (let ((text (str (field r :stderr) (field r :stdout))))
+          (if (or (string-contains? (w/lower text) "not found")
+                  (string-contains? (w/lower text) "no such")
+                  (string-contains? (w/lower text) "missing"))
+              (w/not-found "VFS path not found"
+                (list (list :desktop (field desktop :id)) (list :path path)))
+              (w/unavailable "VFS history failed"
+                (list (list :desktop (field desktop :id)) (list :path path)
+                      (list :detail (w/tail text 500)))))))))
+
+(defun w/vfs-find-version (rows version)
+  (cond
+    ((nil? rows) nil)
+    ((= (w/vfs-row-version (first rows)) version) (first rows))
+    (else (w/vfs-find-version (rest rows) version))))
+
+(defun w/vfs-find-cid (rows cid)
+  (cond
+    ((nil? rows) nil)
+    ((= (str (field (first rows) :content_id)) cid) (first rows))
+    (else (w/vfs-find-cid (rest rows) cid))))
+
+(defun w/vfs-history-entry (row)
+  (list (list :version (field row :version))
+        (list :content_id (field row :content_id))
+        (list :size (field row :size))
+        (list :created_at_ms (field row :created_at_ms))
+        (list :author (field row :actor))
+        (list :actor (field row :actor))
+        (list :origin (field row :origin))
+        ;; The store has no message field yet; always null for now.
+        (list :message nil)))
+
+(defun w/vfs-history (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((path (w/safe-path (field args :path))))
+          (if (w/err? path)
+              path
+              (let ((rows (w/vfs-history-rows ctx desktop path)))
+                (if (w/err? rows)
+                    rows
+                    (let ((limit (w/max 1 (w/min (w/to-number (field args :limit) 50) 200))))
+                      (let ((head (first rows)))
+                        (list
+                          (list :provider "vfs")
+                          (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
+                          (list :desktop (field desktop :id))
+                          (list :path path)
+                          (list :head (if (nil? head) nil (w/vfs-history-entry head)))
+                          (list :versions (w/vec (map 'w/vfs-history-entry
+                                                      (w/take-safe limit rows))))
+                          (list :total (w/count rows))
+                          (list :truncated (> (w/count rows) limit))
+                          (list :message_note "fungos-vfs history has no message field; message is null until the store persists it")))))))))))
+
+;; Restore a prior version as a NEW head version (history is append-only;
+;; nothing is rewritten). The target must be a version of this path in this
+;; Desktop, and expected_content_id must name the current head.
+(defun w/vfs-restore (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((path (w/safe-path (field args :path))))
+          (if (w/err? path)
+              path
+              (let ((opts (w/vfs-write-opts
+                            (w/jassoc :mode "replace" args))))
+                (if (w/err? opts)
+                    opts
+                    (let ((version (w/to-number (field args :version) nil))
+                          (cid (w/opt-str args :content_id)))
+                      (cond
+                        ((and (not (nil? (w/opt-str args :mode)))
+                              (not (= (w/opt-str args :mode) "replace")))
+                         (w/invalid "vfs_restore is always a replace; mode must be omitted or replace" nil))
+                        ((and (nil? version) (nil? cid))
+                         (w/invalid "version or content_id is required" nil))
+                        ((and (not (nil? cid)) (not (w/cid-valid? (w/lower cid))))
+                         (w/invalid "content_id must be blake3:<64 hex>"
+                           (list (list :content_id cid))))
+                        (else
+                         (let ((existing (w/vfs-stat-value ctx desktop path)))
+                           (let ((bad (w/vfs-head-check desktop path existing opts
+                                        "artifact already exists")))
+                             (cond
+                               ((not (nil? bad)) bad)
+                               ((not (field existing :found))
+                                (w/not-found "VFS path not found"
+                                  (list (list :desktop (field desktop :id))
+                                        (list :path path))))
+                               (else
+                                (let ((rows (w/vfs-history-rows ctx desktop path)))
+                                  (if (w/err? rows)
+                                      rows
+                                      (let ((by-version (if (nil? version) nil
+                                                            (w/vfs-find-version rows version)))
+                                            (by-cid (if (nil? cid) nil
+                                                        (w/vfs-find-cid rows (w/lower cid)))))
+                                        (let ((target (if (nil? by-version) by-cid by-version)))
+                                          (cond
+                                            ((nil? target)
+                                             (w/not-found "no such version of this path in this Desktop"
+                                               (list (list :desktop (field desktop :id))
+                                                     (list :path path)
+                                                     (list :version version)
+                                                     (list :content_id cid))))
+                                            ((and (not (nil? by-version)) (not (nil? by-cid))
+                                                  (not (= (str (field by-version :content_id))
+                                                          (str (field by-cid :content_id)))))
+                                             (w/invalid "version and content_id name different versions"
+                                               (list (list :version version)
+                                                     (list :content_id cid))))
+                                            (else
+                                             (w/vfs-restore-put ctx desktop path existing opts target)))))))))))))))))))))
+
+(defun w/vfs-restore-put (ctx desktop path existing opts target)
+  (let ((target-cid (str (field target :content_id)))
+        (head (field existing :value)))
+    ;; Authorization: the CID must resolve inside this Desktop, on top of
+    ;; being a recorded version of this path (checked by the caller).
+    (let ((resolved (w/resolve-cid-path ctx desktop target-cid)))
+      (if (w/err? resolved)
+          resolved
+          (let ((bin (w/env ctx :vfs_bin "fungos-vfs"))
+                (root (field desktop :root))
+                (actor (str "mcp:" (w/principal ctx)))
+                (media (if (nil? (field head :media_type))
+                           (w/guess-mime path)
+                           (str (field head :media_type)))))
+            (let ((r (w/exec
+                       (str "mkdir -p \"$HOME/.cache/mcp-tmp\" && tmp=$(mktemp \"$HOME/.cache/mcp-tmp/restore.XXXXXX\") && trap 'rm -f \"$tmp\"' EXIT; "
+                            (w/sh-quote bin) " --root " (w/sh-quote root)
+                            " get " (w/sh-quote target-cid) " --output \"$tmp\" >/dev/null 2>&1 || exit 44; "
+                            (w/sh-quote bin) " --root " (w/sh-quote root)
+                            " put \"$tmp\" " (w/sh-quote path)
+                            " --base " (w/sh-quote (field opts :expected_content_id))
+                            " --media-type " (w/sh-quote media)
+                            " --actor " (w/sh-quote actor) " 2>&1"))))
+              (if (not (field r :ok))
+                  (w/vfs-put-failure ctx desktop path opts
+                    (w/trim (str (field r :stderr) (field r :stdout)))
+                    "VFS restore failed")
+                  (let ((receipt (w/json-or-nil (w/trim (field r :stdout)))))
+                    (let ((after (w/vfs-stat-value ctx desktop path)))
+                      (let ((stat (if (and (not (w/err? after)) (field after :found))
+                                      (field after :value) nil)))
+                        (list
+                          (list :provider "vfs")
+                          (list :status "restored")
+                          (list :mode "replace")
+                          (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
+                          (list :desktop (field desktop :id))
+                          (list :path path)
+                          (list :content_id (if (nil? stat) target-cid (field stat :content_id)))
+                          (list :version (if (nil? stat) nil (field stat :version)))
+                          (list :previous_content_id (field head :content_id))
+                          (list :restored_from (w/vfs-history-entry target))
+                          (list :message (field opts :message))
+                          (list :message_persisted #f)
+                          (list :receipt receipt)
+                          (list :provenance (list (list :principal (w/principal ctx))
+                                                  (list :desktop (field desktop :id))
+                                                  (list :image "mycelium-mcp")
+                                                  (list :at (w/now-iso)))))))))))))))
+
+;; Bounded unified diff between two versions of one path. to_version
+;; defaults to the head. Text only; each side and the diff are capped.
+(defun w/vfs-diff (ctx args)
+  (let ((desktop (w/vfs-desktop ctx args)))
+    (if (w/err? desktop)
+        desktop
+        (let ((path (w/safe-path (field args :path))))
+          (if (w/err? path)
+              path
+              (let ((from-version (w/to-number (field args :from_version) nil))
+                    (to-version (w/to-number (field args :to_version) nil)))
+                (if (nil? from-version)
+                    (w/invalid "from_version is required" nil)
+                    (let ((rows (w/vfs-history-rows ctx desktop path)))
+                      (if (w/err? rows)
+                          rows
+                          (let ((from-row (w/vfs-find-version rows from-version))
+                                (to-row (if (nil? to-version)
+                                            (first rows)
+                                            (w/vfs-find-version rows to-version))))
+                            (cond
+                              ((nil? from-row)
+                               (w/not-found "no such from_version of this path in this Desktop"
+                                 (list (list :desktop (field desktop :id)) (list :path path)
+                                       (list :from_version from-version))))
+                              ((nil? to-row)
+                               (w/not-found "no such to_version of this path in this Desktop"
+                                 (list (list :desktop (field desktop :id)) (list :path path)
+                                       (list :to_version to-version))))
+                              (else
+                               (w/vfs-diff-run ctx desktop path from-row to-row)))))))))))))
+
+(defun w/vfs-diff-run (ctx desktop path from-row to-row)
+  (let ((bin (w/env ctx :vfs_bin "fungos-vfs"))
+        (root (field desktop :root))
+        (from-cid (str (field from-row :content_id)))
+        (to-cid (str (field to-row :content_id))))
+    (let ((r (w/exec
+               (str "mkdir -p \"$HOME/.cache/mcp-tmp\" && a=$(mktemp \"$HOME/.cache/mcp-tmp/diff.XXXXXX\") && b=$(mktemp \"$HOME/.cache/mcp-tmp/diff.XXXXXX\") && d=$(mktemp \"$HOME/.cache/mcp-tmp/diff.XXXXXX\") && trap 'rm -f \"$a\" \"$b\" \"$d\"' EXIT; "
+                    (w/sh-quote bin) " --root " (w/sh-quote root)
+                    " get " (w/sh-quote from-cid) " --output \"$a\" >/dev/null 2>&1 || exit 44; "
+                    (w/sh-quote bin) " --root " (w/sh-quote root)
+                    " get " (w/sh-quote to-cid) " --output \"$b\" >/dev/null 2>&1 || exit 45; "
+                    "sa=$(wc -c < \"$a\" | tr -d ' '); sb=$(wc -c < \"$b\" | tr -d ' '); "
+                    "if [ \"$sa\" -gt 262144 ] || [ \"$sb\" -gt 262144 ]; then echo \"TOO_LARGE:$sa:$sb\"; exit 21; fi; "
+                    "if [ \"$(tr -d '\\000' < \"$a\" | wc -c | tr -d ' ')\" != \"$sa\" ] || [ \"$(tr -d '\\000' < \"$b\" | wc -c | tr -d ' ')\" != \"$sb\" ]; then echo BINARY; exit 22; fi; "
+                    "diff -u --label " (w/sh-quote (str path "@v" (field from-row :version)))
+                    " --label " (w/sh-quote (str path "@v" (field to-row :version)))
+                    " \"$a\" \"$b\" > \"$d\"; rc=$?; "
+                    "if [ \"$rc\" -gt 1 ]; then echo DIFF_FAILED; exit 23; fi; "
+                    "printf 'DIFFBYTES:%s\\n' \"$(wc -c < \"$d\" | tr -d ' ')\"; head -c 65536 \"$d\""))))
+      (if (not (field r :ok))
+          (let ((out (w/trim (str (field r :stderr) (field r :stdout)))))
+            (cond
+              ((string-contains? out "TOO_LARGE:")
+               (w/unavailable "version is too large for an inline diff"
+                 (list (list :desktop (field desktop :id)) (list :path path)
+                       (list :limit 262144) (list :detail out))))
+              ((string-contains? out "BINARY")
+               (w/invalid "vfs_diff requires text versions"
+                 (list (list :desktop (field desktop :id)) (list :path path)
+                       (list :from_version (field from-row :version))
+                       (list :to_version (field to-row :version)))))
+              (else
+               (w/unavailable "VFS diff failed"
+                 (list (list :desktop (field desktop :id)) (list :path path)
+                       (list :detail (w/tail out 500)))))))
+          (let ((lines (string-split (field r :stdout) "\n")))
+            (let ((diff-bytes (w/to-number
+                                (w/trim (string-replace (first lines) "DIFFBYTES:" ""))
+                                0))
+                  (diff-text (w/join "\n" (rest lines))))
+              (list
+                (list :provider "vfs")
+                (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
+                (list :desktop (field desktop :id))
+                (list :path path)
+                (list :from (w/vfs-history-entry from-row))
+                (list :to (w/vfs-history-entry to-row))
+                (list :identical (= diff-bytes 0))
+                (list :diff diff-text)
+                (list :diff_bytes diff-bytes)
+                (list :truncated (> diff-bytes 65536))
+                (list :limit 65536))))))))
+
+;; vfs_read {version}: resolve the version through this path's history in
+;; this Desktop, then read that content id with the usual bounds.
+(defun w/vfs-read-version (ctx desktop args path version)
+  (let ((rows (w/vfs-history-rows ctx desktop path)))
+    (if (w/err? rows)
+        rows
+        (let ((row (w/vfs-find-version rows version)))
+          (if (nil? row)
+              (w/not-found "no such version of this path in this Desktop"
+                (list (list :desktop (field desktop :id)) (list :path path)
+                      (list :version version)))
+              (let ((cid (str (field row :content_id)))
+                    (size (w/to-number (field row :size) 0))
+                    (head (first rows)))
+                (let ((mime (w/guess-mime path))
+                      (offset (w/max 0 (w/to-number (field args :offset) 0))))
+                  (let ((limit0 (if (nil? (field args :limit))
+                                    1073741824
+                                    (w/max 0 (w/to-number (field args :limit) 0)))))
+                    (let ((avail (w/max 0 (- size offset))))
+                      (let ((slice-len (w/min avail (w/min limit0 1048576))))
+                        (let ((base (list
+                                      (list :provider "vfs")
+                                      (list :vfs_ref (str "vfs://" (field desktop :id) "/" path))
+                                      (list :desktop (field desktop :id))
+                                      (list :path path)
+                                      (list :version version)
+                                      (list :content_id cid)
+                                      (list :head_version (if (nil? head) nil (field head :version)))
+                                      (list :head_content_id (if (nil? head) nil (field head :content_id)))
+                                      (list :stat row)
+                                      (list :offset offset)
+                                      (list :length slice-len)
+                                      (list :eof (>= (+ offset slice-len) size))
+                                      (list :next_offset (if (< (+ offset slice-len) size)
+                                                             (str (+ offset slice-len)) nil))
+                                      (list :truncated (< (+ offset slice-len) size))
+                                      (list :media_type mime))))
+                          (cond
+                            ((> size 1048576)
+                             (w/jassoc :too_large #t
+                               (w/jassoc :limit 1048576
+                                 (w/jassoc :delivered_as "resource_link" base))))
+                            ((w/media-text? mime)
+                             (let ((r (w/vfs-read-slice ctx desktop cid offset slice-len)))
+                               (if (not (field r :ok))
+                                   (w/unavailable "VFS read failed"
+                                     (list (list :desktop (field desktop :id))
+                                           (list :path path) (list :version version)
+                                           (list :detail (w/tail (str (field r :stderr) (field r :stdout)) 500))))
+                                   (w/jassoc :encoding "utf8"
+                                     (w/jassoc :text (field r :stdout)
+                                       (w/jassoc :__content
+                                         (list (list (list :type "text")
+                                                     (list :text (field r :stdout))))
+                                         base))))))
+                            (else
+                             (w/jassoc :encoding "binary"
+                               (w/jassoc :binary #t
+                                 (w/jassoc :delivered_as "resource_link"
+                                   (w/jassoc :size size base)))))))))))))))))
 
 ;;; media MRU projections
 
@@ -3752,6 +4269,9 @@
     ((= tool "vfs_upload_status") (w/vfs-upload-status ctx args))
     ((= tool "vfs_upload_finalize") (w/vfs-upload-finalize ctx args))
     ((= tool "vfs_upload_abort") (w/vfs-upload-abort ctx args))
+    ((= tool "vfs_history") (w/vfs-history ctx args))
+    ((= tool "vfs_restore") (w/vfs-restore ctx args))
+    ((= tool "vfs_diff") (w/vfs-diff ctx args))
     ((= tool "media_recent") (w/media-recent ctx args))
     ((= tool "media_stage") (w/media-stage ctx args))
     ((= tool "media_pin") (w/media-pin ctx args))

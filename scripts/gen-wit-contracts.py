@@ -29,7 +29,7 @@ WRITE_TOOLS = {
     "directors_inference_rollback", "directors_inference_probe",
     "vfs_mkdir", "vfs_write", "vfs_upload", "vfs_upload_begin",
     "vfs_upload_chunk", "vfs_upload_status", "vfs_upload_finalize",
-    "vfs_upload_abort", "media_stage", "media_pin", "docs_create_sample",
+    "vfs_upload_abort", "vfs_restore", "media_stage", "media_pin", "docs_create_sample",
     "docs_edit_blocks", "sheets_edit_cells", "providers_invoke",
     "journals_create", "journals_edit", "journals_run", "journals_cancel",
 }
