@@ -597,6 +597,21 @@ fn required_scope_for_tool(name: &str) -> &'static str {
         return "mcp:write";
     }
     match name {
+        // Director control ops use the canonical 5-scope catalog the
+        // backend enforces (mycelium-mcp.mjs requiredScopeForTool):
+        // dispatch for send/control, tasks:write for assign. Requiring
+        // mcp:write here made directors_send unreachable for full_admin
+        // mycelium keys, whose catalog has no mcp:write (2026-12-22).
+        "directors_send"
+        | "directors_pause"
+        | "directors_resume"
+        | "directors_capacity"
+        | "directors_scale"
+        | "directors_provision"
+        | "directors_inference_apply"
+        | "directors_inference_rollback"
+        | "directors_inference_probe" => "mcp:dispatch",
+        "directors_assign" => "mcp:tasks:write",
         "agents_create"
         | "agents_create_native"
         | "agents_send"
