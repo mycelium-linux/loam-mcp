@@ -1932,6 +1932,21 @@ fn vfs_peer_record(url: &str, ok: bool) {
     }
 }
 
+/// Dedupe peer URLs and drop this gateway's own advertised URL: the
+/// static `peer_urls` fallback can contain self, and a hop-guarded
+/// self-call only wastes a round trip and pollutes `peers_checked`.
+fn vfs_pullthrough_peers(peers: Vec<String>, advertise_url: Option<&str>) -> Vec<String> {
+    let self_url = advertise_url.map(|url| url.trim_end_matches('/'));
+    let mut peers: Vec<String> = peers
+        .iter()
+        .map(|url| url.trim_end_matches('/').to_string())
+        .filter(|url| Some(url.as_str()) != self_url)
+        .collect();
+    peers.sort();
+    peers.dedup();
+    peers
+}
+
 async fn vfs_pull_through(
     app: &Shared,
     headers: &HeaderMap,
@@ -1965,8 +1980,7 @@ async fn vfs_pull_through(
     if peers.is_empty() {
         peers = app.cfg.peer_urls.clone();
     }
-    peers.sort();
-    peers.dedup();
+    peers = vfs_pullthrough_peers(peers, app.cfg.advertise_url.as_deref());
     if peers.is_empty() {
         return Response::from_parts(parts, axum::body::Body::from(bytes));
     }
@@ -4343,6 +4357,19 @@ mod upstream_routing_tests {
         assert!(!vfs_local_miss("vfs_stat", &args, &denied));
         assert!(is_vfs_pullthrough_tool("vfs_read"));
         assert!(!is_vfs_pullthrough_tool("vfs_write"));
+    }
+
+    #[test]
+    fn vfs_pullthrough_peers_filters_self_and_dedupes() {
+        let peers = vec![
+            "http://100.80.85.86:18805".to_string(),
+            "http://100.74.130.83:18805/".to_string(),
+            "http://100.74.130.83:18805".to_string(),
+        ];
+        assert_eq!(
+            vfs_pullthrough_peers(peers, Some("http://100.80.85.86:18805/")),
+            vec!["http://100.74.130.83:18805".to_string()]
+        );
     }
 }
 
