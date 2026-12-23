@@ -373,6 +373,8 @@ fn tool_consent(name: &str) -> Option<(&'static str, &'static str, &'static str)
         | "vfs_upload_status"
         | "vfs_upload_finalize"
         | "vfs_upload_abort" => Some(("vfs", "upload", "write")),
+        "vfs_history" | "vfs_diff" => Some(("vfs", "read", "read")),
+        "vfs_restore" => Some(("vfs", "write", "write")),
         "media_recent" => Some(("media", "recent", "read")),
         "media_stage" => Some(("media", "stage", "write")),
         "media_pin" => Some(("media", "pin", "write")),
@@ -1131,6 +1133,8 @@ fn is_replay_safe_tool(name: &str) -> bool {
             | "vfs_read"
             | "vfs_search"
             | "vfs_get"
+            | "vfs_history"
+            | "vfs_diff"
             | "docs_list"
             | "docs_read"
             | "sheets_read"

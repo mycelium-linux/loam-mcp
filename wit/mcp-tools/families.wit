@@ -633,8 +633,9 @@ interface vfs {
     offset: option<s64>,
     limit: option<s64>,
     include-binary: option<bool>,
+    version: option<s64>,
   }
-  /// Read a bounded slice of a text artifact from an authorized Desktop VFS. Binary content is returned as metadata/content id, not a large base64 blob.
+  /// Read a bounded slice of a text artifact from an authorized Desktop VFS. Binary content is returned as metadata/content id, not a large base64 blob. Pass version to read a prior version of path (resolved through that path's history in this Desktop) instead of the head.
   /// @mcp.tool vfs_read
   /// @mcp.family vfs
   /// @mcp.interface vfs
@@ -644,7 +645,7 @@ interface vfs {
   /// @mcp.sensitive false
   /// @mcp.idempotent true
   /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
-  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"cid":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":0,"maximum":1048576},"include_binary":{"type":"boolean"}},"required":[]}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"cid":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":0,"maximum":1048576},"include_binary":{"type":"boolean"},"version":{"type":"integer","minimum":1}},"required":[]}
   read: func(args: vfs-read-args) -> result<json-string, tool-error>;
   record vfs-get-args {
     desktop: option<string>,
@@ -702,8 +703,11 @@ interface vfs {
     text: string,
     media-type: option<string>,
     idempotency-key: option<string>,
+    mode: option<string>,
+    expected-content-id: option<string>,
+    message: option<string>,
   }
-  /// Create a text artifact in an authorized Desktop VFS. Create-only: an existing path is refused, never silently overwritten.
+  /// Write a text artifact in an authorized Desktop VFS. Default mode create refuses an existing path, never silently overwriting. mode replace overwrites only when expected_content_id names the current head (CAS; typed -32009 conflict with the current head otherwise), creating a new version; replace on an absent path creates version 1. message is echoed in the receipt but not persisted: the store has no message field yet.
   /// @mcp.tool vfs_write
   /// @mcp.family vfs
   /// @mcp.interface vfs
@@ -713,15 +717,18 @@ interface vfs {
   /// @mcp.sensitive false
   /// @mcp.idempotent true
   /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
-  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"text":{"type":"string"},"media_type":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["path","text"]}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"text":{"type":"string"},"media_type":{"type":"string"},"idempotency_key":{"type":"string"},"mode":{"type":"string","enum":["create","replace"]},"expected_content_id":{"type":"string","pattern":"^blake3:[0-9a-fA-F]{64}$"},"message":{"type":"string","maxLength":1024}},"required":["path","text"]}
   write: func(args: vfs-write-args) -> result<json-string, tool-error>;
   record vfs-upload-args {
     desktop: option<string>,
     path: string,
     content-base64: string,
     media-type: option<string>,
+    mode: option<string>,
+    expected-content-id: option<string>,
+    message: option<string>,
   }
-  /// Create a small binary artifact in an authorized Desktop VFS from base64 (bounded at 64 KiB). Above that bound the result is upload_required with a staged tool workflow; no large base64 is placed in model context.
+  /// Write a small binary artifact in an authorized Desktop VFS from base64. Default mode create refuses an existing path; mode replace CAS-overwrites the head named by expected_content_id as a new version (replace on an absent path creates version 1). Above the inline bound the result is upload_required with a staged tool workflow carrying mode/expected_content_id/message into vfs_upload_begin; no large base64 is placed in model context. message is echoed, not persisted (store has no message field yet).
   /// @mcp.tool vfs_upload
   /// @mcp.family vfs
   /// @mcp.interface vfs
@@ -731,7 +738,7 @@ interface vfs {
   /// @mcp.sensitive false
   /// @mcp.idempotent false
   /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
-  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"content_base64":{"type":"string"},"media_type":{"type":"string"}},"required":["path","content_base64"]}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"content_base64":{"type":"string"},"media_type":{"type":"string"},"mode":{"type":"string","enum":["create","replace"]},"expected_content_id":{"type":"string","pattern":"^blake3:[0-9a-fA-F]{64}$"},"message":{"type":"string","maxLength":1024}},"required":["path","content_base64"]}
   upload: func(args: vfs-upload-args) -> result<json-string, tool-error>;
   record vfs-upload-begin-args {
     desktop: option<string>,
@@ -739,8 +746,11 @@ interface vfs {
     media-type: option<string>,
     size: s64,
     expected-sha256: option<string>,
+    mode: option<string>,
+    expected-content-id: option<string>,
+    message: option<string>,
   }
-  /// Begin a resumable staged binary upload for one authorized Desktop path. Reserves a private staging handle with an exact byte size, chunk bound, quota and expiry. No artifact is visible in the VFS until vfs_upload_finalize.
+  /// Begin a resumable staged binary upload for one authorized Desktop path. Reserves a private staging handle with an exact byte size, chunk bound, quota and expiry. Default mode create refuses an existing path; mode replace requires expected_content_id to name the current head and carries mode/expected_content_id/message in the staged metadata for the finalize CAS re-check. No artifact is visible in the VFS until vfs_upload_finalize.
   /// @mcp.tool vfs_upload_begin
   /// @mcp.family vfs
   /// @mcp.interface vfs
@@ -750,7 +760,7 @@ interface vfs {
   /// @mcp.sensitive false
   /// @mcp.idempotent false
   /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
-  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"media_type":{"type":"string"},"size":{"type":"integer","minimum":0},"expected_sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"}},"required":["path","size"]}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"media_type":{"type":"string"},"size":{"type":"integer","minimum":0},"expected_sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"mode":{"type":"string","enum":["create","replace"]},"expected_content_id":{"type":"string","pattern":"^blake3:[0-9a-fA-F]{64}$"},"message":{"type":"string","maxLength":1024}},"required":["path","size"]}
   upload-begin: func(args: vfs-upload-begin-args) -> result<json-string, tool-error>;
   record vfs-upload-chunk-args {
     desktop: option<string>,
@@ -790,8 +800,11 @@ interface vfs {
     desktop: option<string>,
     upload-id: string,
     expected-sha256: option<string>,
+    mode: option<string>,
+    expected-content-id: option<string>,
+    message: option<string>,
   }
-  /// Atomically commit a complete staged upload through the existing VFS put/CAS path. Verifies exact byte size and SHA-256, refuses an existing path without overwrite, then verifies the VFS content id and size receipt. Retrying the same committed handle returns the same receipt.
+  /// Atomically commit a complete staged upload through the VFS put/CAS path. Verifies exact byte size and SHA-256, then re-checks the staged mode/expected_content_id against the current head (create refuses an existing path; replace CAS-writes a new version over the named head, -32009 if the head moved). mode/expected_content_id repeated here must match the staged metadata. Retrying the same committed handle returns the same receipt.
   /// @mcp.tool vfs_upload_finalize
   /// @mcp.family vfs
   /// @mcp.interface vfs
@@ -801,7 +814,7 @@ interface vfs {
   /// @mcp.sensitive false
   /// @mcp.idempotent true
   /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
-  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"upload_id":{"type":"string"},"expected_sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"}},"required":["upload_id"]}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"upload_id":{"type":"string"},"expected_sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"mode":{"type":"string","enum":["create","replace"]},"expected_content_id":{"type":"string","pattern":"^blake3:[0-9a-fA-F]{64}$"},"message":{"type":"string","maxLength":1024}},"required":["upload_id"]}
   upload-finalize: func(args: vfs-upload-finalize-args) -> result<json-string, tool-error>;
   record vfs-upload-abort-args {
     desktop: option<string>,
@@ -819,6 +832,61 @@ interface vfs {
   /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
   /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"upload_id":{"type":"string"}},"required":["upload_id"]}
   upload-abort: func(args: vfs-upload-abort-args) -> result<json-string, tool-error>;
+  record vfs-history-args {
+    desktop: option<string>,
+    path: string,
+    limit: option<s64>,
+  }
+  /// List versions of one authorized Desktop VFS path, newest first: version, content id, size, created_at_ms, author/actor, origin, and message (always null until fungos-vfs persists a message field).
+  /// @mcp.tool vfs_history
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function history
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200}},"required":["path"]}
+  history: func(args: vfs-history-args) -> result<json-string, tool-error>;
+  record vfs-restore-args {
+    desktop: option<string>,
+    path: string,
+    version: option<s64>,
+    content-id: option<string>,
+    expected-content-id: option<string>,
+    message: option<string>,
+  }
+  /// Restore a prior version (by version or content_id, which must be a recorded version of this path in this Desktop) as a NEW head version; history stays append-only. expected_content_id must name the current head (CAS; typed -32009 conflict with the current head otherwise). message is echoed, not persisted (store has no message field yet).
+  /// @mcp.tool vfs_restore
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function restore
+  /// @mcp.effect write
+  /// @mcp.scope mcp:tasks:write
+  /// @mcp.sensitive false
+  /// @mcp.idempotent false
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"version":{"type":"integer","minimum":1},"content_id":{"type":"string","pattern":"^blake3:[0-9a-fA-F]{64}$"},"expected_content_id":{"type":"string","pattern":"^blake3:[0-9a-fA-F]{64}$"},"message":{"type":"string","maxLength":1024}},"required":["path","expected_content_id"],"anyOf":[{"required":["version"]},{"required":["content_id"]}]}
+  restore: func(args: vfs-restore-args) -> result<json-string, tool-error>;
+  record vfs-diff-args {
+    desktop: option<string>,
+    path: string,
+    from-version: s64,
+    to-version: option<s64>,
+  }
+  /// Bounded unified text diff between two versions of one authorized Desktop VFS path. to_version defaults to the head. Each side is capped at 256 KiB and the diff at 64 KiB (truncated flag); binary versions are refused.
+  /// @mcp.tool vfs_diff
+  /// @mcp.family vfs
+  /// @mcp.interface vfs
+  /// @mcp.function diff
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"*","access":"read"}
+  /// @mcp.input {"type":"object","properties":{"desktop":{"type":"string"},"path":{"type":"string"},"from_version":{"type":"integer","minimum":1},"to_version":{"type":"integer","minimum":1}},"required":["path","from_version"]}
+  diff: func(args: vfs-diff-args) -> result<json-string, tool-error>;
 }
 
 interface media {
