@@ -3361,7 +3361,7 @@
   (if (or (nil? origins) (= (w/count origins) 0))
       (list (list :ok #t) (list :rows rows) (list :states states) (list :meta meta))
       (let ((o (first origins)))
-        (let ((res (w/acp-call ctx o "session/list" (list) 4000)))
+        (let ((res (w/acp-call ctx o "session/list" (list) 10)))
           (if (w/err? res)
               (if first?
                   res
