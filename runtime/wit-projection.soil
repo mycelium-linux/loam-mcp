@@ -3513,7 +3513,7 @@
                           "  SECRET=$(printf '%s' \"$LRESP\" | jq -r '.secret_b64 // empty' | base64 -d)\n"
                           "  if [ -n \"$ENVNAME\" ]; then export \"$ENVNAME=$SECRET\"; fi\n"
                           "else\n"
-                          "  REQ=$(printf '%s' \"$CRED\" | jq -r '.required // true')\n"
+                          "  REQ=$(printf '%s' \"$CRED\" | jq -r 'if has(\"required\") then .required else true end')\n"
                           "  [ \"$REQ\" = false ] || emit_error -32004 \"provider requires a credential reference\" unavailable\n"
                           "fi\n"
                           "RQ=$(jq -nc --arg method \"$METHOD\" --slurpfile payload \"$T.payload\" '{method:$method,payload:($payload[0] // {})}')\n"
