@@ -20,6 +20,18 @@ wit-parser = "0.247"
 # index family: read-only per-Desktop soil:index SQLite. Bundled so the
 # musl static bob build needs no system sqlite.
 rusqlite = { version = "0.32", default-features = false, features = ["bundled"] }
+# index family query embedder: same Model2Vec crate/version and encode args
+# as the Loam host indexer, so gateway query vectors live in exactly the
+# indexed vector space. Features trimmed vs loam (fancy-regex/hf-hub):
+# fancy-regex pulls esaxx_fast C++ which breaks the musl static build, and
+# hf-hub is download-only. potion-base-8M tokenizer is BertNormalizer +
+# BertPreTokenizer + WordPiece (no regex split), so local-only inference is
+# sufficient; the gateway loads a vendored path and never downloads.
+model2vec-rs = { version = "0.4", default-features = false, features = ["local-only"] }
+# tokenizers refuses to compile without onig|fancy-regex; enable fancy-regex
+# (pure Rust) directly instead of via model2vec-rs, whose fancy-regex feature
+# also pulls esaxx_fast (C++, breaks musl static) + progressbar.
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 wit-component = "0.247"
 
 [profile.release]

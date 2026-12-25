@@ -7,12 +7,16 @@
 //! image has no soil:index runner capability and cannot read SQLite, so a
 //! Soil projection cannot serve these tools today. Read-only: the DB is
 //! opened `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only`; this module never
-//! refreshes, embeds, or writes. Desktop ACL (principal policy intersected
+//! refreshes or writes. Query embedding is local Model2Vec (same crate,
+//! model, and encode args as the Loam host indexer) over a vendored model
+//! directory; a caller-supplied `query_vector` still wins, and vectors
+//! from a different model id are never mixed (typed degraded reason). Desktop ACL (principal policy intersected
 //! with the caller's selected desktops) is enforced before any DB path is
 //! resolved, and one call only ever opens one Desktop's DB, so results can
 //! never merge across desktops.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -371,6 +375,7 @@ fn state_value(desktop: &Desktop) -> Value {
                 "fts_rows": count(&conn, "SELECT count(*) FROM chunks_fts"),
                 "vectors": count(&conn, "SELECT count(*) FROM vectors"),
                 "vectors_by_model": Value::Object(vectors_by_model),
+                "gateway_embedder": embedder_status(),
             })
         }
         Err(error) => json!({
@@ -381,6 +386,157 @@ fn state_value(desktop: &Desktop) -> Value {
             "reason": error.message,
         }),
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Gateway query embedder: local Model2Vec, mirroring Loam host
+// `vfs_host::embeddings::Model2VecEmbedder` (model2vec-rs 0.4,
+// `encode_with_args(texts, Some(512), 32)`, model_id `model2vec:<path>`).
+// Config (gateway names win, indexer names accepted so one env configures
+// both): LOAM_GATEWAY_INDEX_EMBEDDER|LOAM_INDEX_EMBEDDER =
+// model2vec|none (unset: model2vec iff a vendored model dir exists),
+// LOAM_GATEWAY_INDEX_MODEL_PATH|LOAM_INDEX_MODEL_PATH (default
+// ~/.local/share/loam/models/potion-base-8M). Local path load only; the
+// gateway never downloads a model and never calls hosted inference, so
+// personal queries stay on-host. Load is lazy (first semantic search) and
+// cached for the process; a load failure is a typed degraded reason, not
+// a gateway failure, and lexical search keeps working.
+
+struct GatewayEmbedder {
+    model: Mutex<model2vec_rs::model::StaticModel>,
+    model_id: String,
+    dimension: usize,
+}
+
+/// Pure config resolution, unit-tested. `default_path` is the vendored
+/// candidate (already existence-checked by the caller when mode is unset).
+fn embedder_config(
+    mode: &str,
+    explicit_path: Option<PathBuf>,
+    default_path: Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    match mode {
+        "none" | "off" => Ok(None),
+        "model2vec" => match explicit_path.or(default_path) {
+            Some(path) => Ok(Some(path)),
+            None => Err(
+                "gateway embedder mode=model2vec but no vendored model directory                  (set LOAM_GATEWAY_INDEX_MODEL_PATH)"
+                    .to_string(),
+            ),
+        },
+        "" => Ok(explicit_path.or(default_path)),
+        other => Err(format!(
+            "gateway embedder mode {other:?} is not model2vec|none"
+        )),
+    }
+}
+
+fn embedder_env_config() -> Result<Option<PathBuf>, String> {
+    let mode = std::env::var("LOAM_GATEWAY_INDEX_EMBEDDER")
+        .or_else(|_| std::env::var("LOAM_INDEX_EMBEDDER"))
+        .unwrap_or_default();
+    let explicit = std::env::var_os("LOAM_GATEWAY_INDEX_MODEL_PATH")
+        .or_else(|| std::env::var_os("LOAM_INDEX_MODEL_PATH"))
+        .map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let default = home
+        .map(|h| h.join(".local/share/loam/models/potion-base-8M"))
+        .filter(|p| p.is_dir());
+    // An explicit path that does not exist is a config error worth naming,
+    // not a silent fallthrough to a different model.
+    if let Some(path) = &explicit {
+        if mode != "none" && mode != "off" && !path.is_dir() {
+            return Err(format!(
+                "gateway embedder model path {} is not a directory",
+                path.display()
+            ));
+        }
+    }
+    embedder_config(&mode, explicit, default)
+}
+
+/// Config-only status for index_state; never loads the model.
+fn embedder_status() -> Value {
+    match embedder_env_config() {
+        Ok(Some(path)) => json!({
+            "configured": true,
+            "kind": "model2vec",
+            "model_id": format!("model2vec:{}", path.display()),
+            "model_path": path.display().to_string(),
+            "local_only": true,
+        }),
+        Ok(None) => json!({
+            "configured": false,
+            "kind": "model2vec",
+            "reason": "no vendored Model2Vec model directory or embedder disabled",
+            "local_only": true,
+        }),
+        Err(reason) => json!({
+            "configured": false,
+            "kind": "model2vec",
+            "reason": reason,
+            "local_only": true,
+        }),
+    }
+}
+
+fn gateway_embedder() -> Result<&'static GatewayEmbedder, String> {
+    static EMBEDDER: OnceLock<Result<GatewayEmbedder, String>> = OnceLock::new();
+    EMBEDDER
+        .get_or_init(|| {
+            let path = embedder_env_config()?
+                .ok_or_else(|| "gateway embedder not configured (no vendored Model2Vec model directory, or disabled)".to_string())?;
+            let model = model2vec_rs::model::StaticModel::from_pretrained(&path, None, None, None)
+                .map_err(|e| format!("load vendored Model2Vec {}: {e}", path.display()))?;
+            let dimension = model.dim();
+            Ok(GatewayEmbedder {
+                model: Mutex::new(model),
+                model_id: format!("model2vec:{}", path.display()),
+                dimension,
+            })
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+/// Vectors from two models must never mix: exact model_id match required.
+fn model_matches(embedder_model_id: &str, indexed_model: &str) -> bool {
+    embedder_model_id == indexed_model
+}
+
+/// Embed one query locally. Err is a human/typed degraded reason.
+fn embed_query(q: &str, indexed_model: &str) -> Result<(Vec<f64>, String, usize), String> {
+    let embedder = gateway_embedder()?;
+    if !model_matches(&embedder.model_id, indexed_model) {
+        return Err(format!(
+            "gateway embedder {} does not match indexed model {}; refusing to mix vector spaces",
+            embedder.model_id, indexed_model
+        ));
+    }
+    let vectors = {
+        let model = embedder
+            .model
+            .lock()
+            .map_err(|_| "gateway embedder model lock poisoned".to_string())?;
+        model.encode_with_args(&[q.to_string()], Some(512), 32)
+    };
+    let vector = vectors
+        .into_iter()
+        .next()
+        .ok_or_else(|| "gateway embedder returned no vector".to_string())?;
+    if vector.len() != embedder.dimension {
+        return Err(format!(
+            "gateway embedder dimension {} != model dimension {}",
+            vector.len(),
+            embedder.dimension
+        ));
+    }
+    Ok((
+        vector.iter().map(|x| *x as f64).collect(),
+        embedder.model_id.clone(),
+        embedder.dimension,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -762,11 +918,19 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
     let kinds = arg_str_list(args, "kinds", 8);
     let fields = arg_str_list(args, "fields", 24);
     let since_ms = args.get("since_ms").and_then(Value::as_i64);
-    let query_vector: Vec<f64> = args
+    let mut query_vector: Vec<f64> = args
         .get("query_vector")
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(Value::as_f64).collect())
         .unwrap_or_default();
+    let mut semantic_source: Option<&str> = if query_vector.is_empty() {
+        None
+    } else {
+        Some("query_vector")
+    };
+    let mut embedder_model_id: Option<String> = None;
+    let mut embedder_dimension: Option<usize> = None;
+    let mut semantic_reason: Option<String> = None;
 
     let (conn, _path) = open_index(desktop)?;
     let schema = schema(&conn);
@@ -774,21 +938,40 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
     let vectors_total = count(&conn, "SELECT count(*) FROM vectors");
     let model = pick_model(&conn, arg_str(args, "model"))?;
 
+    // No caller vector: embed the query locally with the gateway Model2Vec
+    // embedder (same model/space as the indexer). Failure degrades hybrid
+    // to lexical with a typed reason; knn stays unsupported, never faked.
+    if query_vector.is_empty() && mode != "lexical" {
+        match &model {
+            Some(indexed_model) => match embed_query(q, indexed_model) {
+                Ok((vector, model_id, dimension)) => {
+                    query_vector = vector;
+                    semantic_source = Some("gateway_model2vec");
+                    embedder_model_id = Some(model_id);
+                    embedder_dimension = Some(dimension);
+                }
+                Err(reason) => semantic_reason = Some(reason),
+            },
+            None => {
+                semantic_reason = Some(
+                    "vectors table is empty for this desktop; lexical ranking only".to_string(),
+                )
+            }
+        }
+    }
+
     let semantic_available = !query_vector.is_empty() && model.is_some();
     if mode == "knn" && !semantic_available {
         return Err(IndexError::unsupported(
-            if query_vector.is_empty() {
-                "mode knn needs query_vector: the gateway has no wired embedder yet \
-                 (host Model2Vec/soil:inference wiring is Lane A); pass a vector from \
-                 the same model as the indexed vectors, or use mode hybrid/lexical"
-            } else {
-                "mode knn needs populated vectors: this desktop index has none yet"
-            },
+            semantic_reason.clone().unwrap_or_else(|| {
+                "mode knn needs populated vectors: this desktop index has none yet".to_string()
+            }),
             json!({
                 "desktop": desktop.id,
                 "vectors": vectors_total,
                 "model": model,
                 "query_vector_dims": query_vector.len(),
+                "gateway_embedder": embedder_status(),
             }),
         ));
     }
@@ -882,10 +1065,15 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
             "available": semantic_available,
             "model": model,
             "vectors": vectors_total,
-            "reason": if semantic_available { Value::Null } else if query_vector.is_empty() {
-                json!("no query_vector supplied and gateway embedder not wired yet; lexical ranking only")
+            "source": semantic_source,
+            "embedder_model_id": embedder_model_id,
+            "embedder_dimension": embedder_dimension,
+            "reason": if semantic_available {
+                Value::Null
+            } else if mode == "lexical" {
+                json!("mode lexical: semantic ranking not requested")
             } else {
-                json!("vectors table is empty for this desktop; lexical ranking only")
+                json!(semantic_reason.unwrap_or_else(|| "semantic ranking unavailable; lexical ranking only".to_string()))
             },
         },
         "hits": values,
@@ -1507,5 +1695,38 @@ pub fn call(
             format!("unknown index tool {other}"),
             json!({}),
         )),
+    }
+}
+
+#[cfg(test)]
+mod embedder_tests {
+    use super::*;
+
+    #[test]
+    fn embedder_config_modes() {
+        let p = PathBuf::from("/models/potion-base-8M");
+        assert_eq!(embedder_config("none", Some(p.clone()), None), Ok(None));
+        assert_eq!(embedder_config("off", None, Some(p.clone())), Ok(None));
+        assert_eq!(
+            embedder_config("model2vec", Some(p.clone()), None),
+            Ok(Some(p.clone()))
+        );
+        assert_eq!(embedder_config("", None, Some(p.clone())), Ok(Some(p)));
+        assert_eq!(embedder_config("", None, None), Ok(None));
+        assert!(embedder_config("model2vec", None, None).is_err());
+        assert!(embedder_config("remote", None, None).is_err());
+    }
+
+    #[test]
+    fn embedder_never_mixes_models() {
+        assert!(model_matches(
+            "model2vec:/home/ajmwagar/.local/share/loam/models/potion-base-8M",
+            "model2vec:/home/ajmwagar/.local/share/loam/models/potion-base-8M"
+        ));
+        assert!(!model_matches(
+            "model2vec:/elsewhere/potion-base-8M",
+            "model2vec:/home/ajmwagar/.local/share/loam/models/potion-base-8M"
+        ));
+        assert!(!model_matches("model2vec:/x", "remote:other"));
     }
 }
