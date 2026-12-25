@@ -1368,6 +1368,126 @@ interface journals {
   cancel: func(args: journals-cancel-args) -> result<json-string, tool-error>;
 }
 
+// Pattern A index family for wit/mcp-tools/families.wit (loam:mcp@0.1.0).
+// Insert this interface before `world mcp-tools` and add `export index;`
+// to the world. Names/schemas: Marbles Addendum 4
+// (index_search/fetch/chain/state) + index_cluster (2026-12-25 lane B).
+// Implementation: native Rust handler src/index.rs (not Soil projection:
+// the Soil image has no soil:index runner capability and cannot read the
+// per-desktop SQLite index; see build-mcp.md). Consent maps to the existing
+// vfs/search read grant, exactly like vfs_search, so no consent-catalog
+// revision bump (which would invalidate every principal's consent) is
+// needed; the index is a derived read view over the same desktop VFS and
+// desktop ACL is enforced in the handler before any DB is opened.
+
+interface index {
+  use types.{json-string, tool-error};
+  record index-search-args {
+    q: string,
+    desktop: option<string>,
+    mode: option<string>,
+    fields: option<list<string>>,
+    limit: option<s64>,
+    cursor: option<string>,
+    snippet-chars: option<s64>,
+    kinds: option<list<string>>,
+    since-ms: option<s64>,
+    max-tokens: option<s64>,
+    model: option<string>,
+    query-vector: option<list<f32>>,
+  }
+  /// Hybrid FTS5 + semantic (exact cosine over soil:index vectors) search over one authorized Desktop index. Compact cited hits: chunk_id, path, content_id, span offsets, tags, desktop, score components; snippet only when snippet_chars > 0. Desktop ACL is enforced before retrieval; results never merge desktops. Semantic needs query_vector (host embedder is not wired in the gateway yet) and populated vectors; without them mode hybrid degrades to lexical and says so, mode knn returns typed unsupported. Server enforces max_tokens by ranked truncation and dedupes by content_id.
+  /// @mcp.tool index_search
+  /// @mcp.family index
+  /// @mcp.interface index
+  /// @mcp.function search
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"search","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"q":{"type":"string","minLength":1,"maxLength":512},"query":{"type":"string","minLength":1,"maxLength":512},"desktop":{"type":"string","maxLength":80},"mode":{"type":"string","enum":["hybrid","lexical","knn"],"default":"hybrid"},"fields":{"type":"array","maxItems":24,"items":{"type":"string","maxLength":40}},"limit":{"type":"integer","minimum":1,"maximum":50,"default":10},"cursor":{"type":"string","maxLength":32},"snippet_chars":{"type":"integer","minimum":0,"maximum":1000,"default":0},"kinds":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":40}},"since_ms":{"type":"integer","minimum":0},"max_tokens":{"type":"integer","minimum":128,"maximum":16000,"default":2000},"model":{"type":"string","maxLength":200},"query_vector":{"type":"array","maxItems":4096,"items":{"type":"number"}}}}
+  search: func(args: index-search-args) -> result<json-string, tool-error>;
+  record index-span {
+    path: string,
+    start: option<s64>,
+    end: option<s64>,
+  }
+  record index-fetch-args {
+    desktop: option<string>,
+    ids: option<list<string>>,
+    spans: option<list<index-span>>,
+    fields: option<list<string>>,
+    max-chars: option<s64>,
+  }
+  /// Lazy expansion of index_search hits by chunk_id (ids) or span {path,start,end}. The only index tool that returns chunk text; hard-capped by max_chars (default 32768, max 65536) with an explicit truncated flag. Desktop ACL enforced before retrieval.
+  /// @mcp.tool index_fetch
+  /// @mcp.family index
+  /// @mcp.interface index
+  /// @mcp.function fetch
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"search","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"desktop":{"type":"string","maxLength":80},"ids":{"type":"array","maxItems":50,"items":{"type":"string","maxLength":512}},"spans":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"properties":{"path":{"type":"string","maxLength":1024},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0}},"required":["path"]}},"fields":{"type":"array","maxItems":24,"items":{"type":"string","maxLength":40}},"max_chars":{"type":"integer","minimum":256,"maximum":65536,"default":32768}}}
+  fetch: func(args: index-fetch-args) -> result<json-string, tool-error>;
+  record index-chain-args {
+    desktop: option<string>,
+    id: string,
+    kind: option<string>,
+    direction: option<string>,
+    depth: option<s64>,
+  }
+  /// Compact chain around one hit id (chunk_id, path, or content_id): kind chunk = sibling chunks of the same document in ordinal order, copies = paths sharing the content_id, supersession = current head only (version history lives in the VFS, use vfs_history; the index DB holds one version per path and says so). Desktop ACL enforced before retrieval.
+  /// @mcp.tool index_chain
+  /// @mcp.family index
+  /// @mcp.interface index
+  /// @mcp.function chain
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"search","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"desktop":{"type":"string","maxLength":80},"id":{"type":"string","minLength":1,"maxLength":1024},"kind":{"type":"string","enum":["chunk","copies","supersession"],"default":"chunk"},"direction":{"type":"string","enum":["head","history"],"default":"history"},"depth":{"type":"integer","minimum":1,"maximum":200,"default":50}},"required":["id"]}
+  chain: func(args: index-chain-args) -> result<json-string, tool-error>;
+  record index-state-args {
+    desktop: option<string>,
+  }
+  /// Index state for one authorized Desktop (or every Desktop the principal may use): ready, generation, rebuilt_at_ms, entries/chunks/fts_rows counts, vectors by model, and the exact DB path checked. A Desktop with no index DB yet reports ready:false, never another Desktop's numbers.
+  /// @mcp.tool index_state
+  /// @mcp.family index
+  /// @mcp.interface index
+  /// @mcp.function state
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"search","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"desktop":{"type":"string","maxLength":80}}}
+  state: func(args: index-state-args) -> result<json-string, tool-error>;
+  record index-cluster-args {
+    desktop: option<string>,
+    k: option<s64>,
+    model: option<string>,
+    max-vectors: option<s64>,
+    dedupe-threshold: option<f32>,
+    terms-per-cluster: option<s64>,
+  }
+  /// Deterministic Lloyd k-means topics + near-duplicate groups over the Desktop index vectors (same vectors as KNN; clusters are an organization layer, never truth). Returns cluster sizes, top terms, nearest paths, and dedupe groups at the cosine threshold. Typed unsupported while the vectors table is empty; no TF-IDF substitute is minted. Desktop ACL enforced before retrieval.
+  /// @mcp.tool index_cluster
+  /// @mcp.family index
+  /// @mcp.interface index
+  /// @mcp.function cluster
+  /// @mcp.effect read
+  /// @mcp.scope mcp:read
+  /// @mcp.sensitive false
+  /// @mcp.idempotent true
+  /// @mcp.consent {"resource":"vfs","operation":"search","access":"read"}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"desktop":{"type":"string","maxLength":80},"k":{"type":"integer","minimum":2,"maximum":128,"default":16},"model":{"type":"string","maxLength":200},"max_vectors":{"type":"integer","minimum":100,"maximum":20000,"default":20000},"dedupe_threshold":{"type":"number","minimum":0.5,"maximum":1.0,"default":0.98},"terms_per_cluster":{"type":"integer","minimum":0,"maximum":20,"default":8}}}
+  cluster: func(args: index-cluster-args) -> result<json-string, tool-error>;
+}
+
 world mcp-tools {
   export types;
   export tasks;
@@ -1380,4 +1500,5 @@ world mcp-tools {
   export providers;
   export desktops;
   export journals;
+  export index;
 }

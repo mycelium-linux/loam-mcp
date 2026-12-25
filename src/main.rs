@@ -1,5 +1,6 @@
 mod config;
 mod directors;
+mod index;
 mod loam;
 mod peers;
 mod spores;
@@ -334,6 +335,9 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
             Some(name) if app.cfg.loam_image_enabled && loam_native_tool(name) => {
                 native_loam(&app, &headers, &request, &request_id, name).await
             }
+            Some(name) if index_native_enabled(&app, name) => {
+                native_index(&app, &headers, &request, &request_id, name).await
+            }
             Some(name) if wit_native_enabled(&app, name) => {
                 native_wit(&app, &headers, &request, &request_id, name).await
             }
@@ -413,6 +417,66 @@ fn wit_native_enabled(app: &App, name: &str) -> bool {
         return false;
     };
     app.wit_families.contains(&tool.family) && wit::soil_supports(name)
+}
+
+/// Index tools are native (src/index.rs reads the per-Desktop soil:index
+/// SQLite read-only); catalog + family gate come from WIT like every other
+/// Pattern A family, implementation does not go through the Soil image.
+fn index_native_enabled(app: &App, name: &str) -> bool {
+    index::is_index_tool(name) && app.wit_families.contains("index")
+}
+
+async fn native_index(
+    app: &Shared,
+    headers: &HeaderMap,
+    request: &Value,
+    request_id: &Value,
+    name: &str,
+) -> Response {
+    let args = request
+        .get("params")
+        .and_then(|params| params.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let auth = match authorize(app, headers, name).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let selected_desktops = header_str(headers, "x-mycelium-desktops")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    // SQLite reads are blocking; keep them off the async workers.
+    let principals_json = app.cfg.principals_json.clone();
+    let principal = auth.principal.clone();
+    let tool = name.to_string();
+    let result = tokio::task::spawn_blocking(move || {
+        index::call(&tool, &args, &principal, &principals_json, &selected_desktops)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => tool_value_response(request_id, value),
+        Ok(Err(error)) => json_response(
+            StatusCode::OK,
+            rpc_error(
+                request_id.clone(),
+                error.code,
+                error.message,
+                Some(error.data),
+                Some(error.kind),
+            ),
+        ),
+        Err(join_error) => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            rpc_error(
+                request_id.clone(),
+                -32011,
+                format!("index handler failed: {join_error}"),
+                None,
+                Some("dependency_unavailable"),
+            ),
+        ),
+    }
 }
 
 /// Tools implemented by the Node backend behind the gateway
@@ -510,7 +574,7 @@ fn loam_native_tool(name: &str) -> bool {
 }
 
 fn is_gateway_native_tool(name: &str) -> bool {
-    loam_native_tool(name) || name == "tasks_move"
+    loam_native_tool(name) || index::is_index_tool(name) || name == "tasks_move"
 }
 
 fn tool_consent(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
@@ -629,6 +693,11 @@ fn tool_consent(name: &str) -> Option<(&'static str, &'static str, &'static str)
         }
         "store_review_add" => Some(("store", "review", "write")),
         "store_install" => Some(("store", "install", "write")),
+        // Index is a derived read view over the same Desktop VFS; reuse the
+        // vfs/search consent grant exactly like vfs_search so no consent
+        // revision bump (which invalidates all consent) is required.
+        "index_search" | "index_fetch" | "index_chain" | "index_state"
+        | "index_cluster" => Some(("vfs", "search", "read")),
         _ => None,
     }
 }
@@ -4412,6 +4481,18 @@ mod upstream_routing_tests {
     fn native_and_external_tools_do_not_proxy() {
         for name in ["directors_list", "directors_get", "tasks_create", "agents_list"] {
             assert!(!is_upstream_tool(name), "{name} is native/WIT, not upstream");
+        }
+    }
+
+    #[test]
+    fn index_tools_are_native_read_scoped_and_consented() {
+        for name in ["index_search", "index_fetch", "index_chain",
+                     "index_state", "index_cluster"] {
+            assert!(!is_upstream_tool(name), "{name} is gateway-native");
+            assert_eq!(tool_consent(name), Some(("vfs", "search", "read")));
+            assert_eq!(required_scope_for_tool(name), "mcp:read");
+            assert!(index::is_index_tool(name));
+            assert!(is_gateway_native_tool(name));
         }
     }
 

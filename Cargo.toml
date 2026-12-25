@@ -17,6 +17,9 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 wit-parser = "0.247"
+# index family: read-only per-Desktop soil:index SQLite. Bundled so the
+# musl static bob build needs no system sqlite.
+rusqlite = { version = "0.32", default-features = false, features = ["bundled"] }
 wit-component = "0.247"
 
 [profile.release]
