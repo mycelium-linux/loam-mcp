@@ -441,14 +441,21 @@ struct Schema {
 fn schema(conn: &Connection) -> Schema {
     let chunks = table_columns(conn, "chunks");
     let entries = table_columns(conn, "entries");
-    let has_span = chunks.contains("start") && chunks.contains("end");
+    // Loam host (soil:index 1.3.0) writes chunks.span_start/span_end;
+    // accept start/end as a fallback spelling.
+    let span_cols = if chunks.contains("span_start") && chunks.contains("span_end") {
+        Some(("c.span_start", "c.span_end"))
+    } else if chunks.contains("start") && chunks.contains("end") {
+        Some(("c.start", "c.end"))
+    } else {
+        None
+    };
+    let has_span = span_cols.is_some();
     Schema {
-        chunk_start: if has_span { "c.start".into() } else { "c.ordinal * 4096".into() },
-        chunk_end: if has_span {
-            "c.end".into()
-        } else {
-            "c.ordinal * 4096 + length(c.text)".into()
-        },
+        chunk_start: span_cols.map(|(s, _)| s.into()).unwrap_or_else(|| "c.ordinal * 4096".into()),
+        chunk_end: span_cols
+            .map(|(_, e)| e.into())
+            .unwrap_or_else(|| "c.ordinal * 4096 + length(c.text)".into()),
         estimated: !has_span,
         tags: if entries.contains("tags") { "e.tags".into() } else { "NULL".into() },
         title: if entries.contains("title") { "e.title".into() } else { "NULL".into() },
