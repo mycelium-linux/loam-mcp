@@ -460,6 +460,11 @@ fn is_upstream_tool(name: &str) -> bool {
             | "spores_list"
             | "spores_inspect"
             | "spores_invoke"
+            | "board_post"
+            | "board_reply"
+            | "board_read"
+            | "board_search"
+            | "board_projects"
     )
 }
 
@@ -537,6 +542,11 @@ fn tool_consent(name: &str) -> Option<(&'static str, &'static str, &'static str)
         "transcript_attachments" => Some(("sessions", "attachments", "read")),
         "thread_transcript" => Some(("sessions", "thread", "read")),
         "marbles_lineage" => Some(("tasks", "lineage", "read")),
+        "board_post" => Some(("board", "post", "write")),
+        "board_reply" => Some(("board", "reply", "write")),
+        "board_read" => Some(("board", "read", "read")),
+        "board_search" => Some(("board", "search", "read")),
+        "board_projects" => Some(("board", "projects", "read")),
         "capabilities_list" => Some(("capabilities", "list", "read")),
         "capabilities_get" => Some(("capabilities", "get", "read")),
         "capabilities_inventory" => Some(("capabilities", "inventory", "read")),
@@ -657,7 +667,9 @@ fn required_scope_for_tool(name: &str) -> &'static str {
         | "agents_rename"
         | "agents_pause"
         | "agents_resume" => "mcp:dispatch",
-        "directors_assign" => "mcp:tasks:write",
+        // Board writes mirror backend requiredScopeForTool (mcp:tasks:write);
+        // reads fall through to consent-read mcp:read.
+        "directors_assign" | "board_post" | "board_reply" => "mcp:tasks:write",
         "agents_create"
         | "agents_create_native"
         | "agents_send"
@@ -1591,6 +1603,31 @@ fn extra_tool_entries() -> Vec<(&'static str, &'static str, Value)> {
             "directors_rename",
             "Rename a Director lane display_name only; lane id unchanged. Requires director write grant.",
             json!({"type":"object","additionalProperties":false,"properties":{"director_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"},"authorized_by":{"type":"string"},"reason":{"type":"string"},"dry_run":{"type":"boolean"},"request_id":{"type":"string"},"display_name":{"type":"string"}},"required":["director_id","authorized_by","display_name"]}),
+        ),
+        (
+            "board_post",
+            "Post a Marbles board claim node to a desktop/project. Stored in that desktop's VFS (marbles-board/posts/<cid>.json); typed edges with why, marble_ids link Marbles, client_nonce dedupes per principal. Author is host-derived.",
+            json!({"type":"object","additionalProperties":false,"properties":{"project":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"desktop":{"type":"string"},"status":{"type":"string","enum":["active","contested"]},"attachments":{"type":"array"},"edges":{"type":"array"},"marble_ids":{"type":"array","items":{"type":"string"}},"client_nonce":{"type":"string"},"request_id":{"type":"string"}},"required":["project","title","body"]}),
+        ),
+        (
+            "board_reply",
+            "Reply to a visible board claim node; inherits parent desktop/project (no cross-ACL reply), reply-to typed edge.",
+            json!({"type":"object","additionalProperties":false,"properties":{"to":{"type":"string"},"body":{"type":"string"},"title":{"type":"string"},"why":{"type":"string"},"attachments":{"type":"array"},"client_nonce":{"type":"string"},"request_id":{"type":"string"}},"required":["to","body"]}),
+        ),
+        (
+            "board_read",
+            "Read board claim nodes by CID (1..20), metadata-first; ACL-hidden and missing are indistinguishable. include_body/include_thread optional.",
+            json!({"type":"object","additionalProperties":false,"properties":{"ids":{"type":"array","items":{"type":"string"}},"desktops":{"type":"array","items":{"type":"string"}},"fields":{"type":"array","items":{"type":"string"}},"include_body":{"type":"boolean"},"include_thread":{"type":"boolean"},"snippet_chars":{"type":"integer"},"request_id":{"type":"string"}},"required":["ids"]}),
+        ),
+        (
+            "board_search",
+            "Search board claim nodes with desktop/project/marble filters; ACL before ranking/counts. Text ranking (board-text-v1), not semantic KNN.",
+            json!({"type":"object","additionalProperties":false,"properties":{"q":{"type":"string"},"project":{"type":"string"},"projects":{"type":"array","items":{"type":"string"}},"desktop":{"type":"string"},"desktops":{"type":"array","items":{"type":"string"}},"marble_id":{"type":"string"},"status":{"type":"string"},"fields":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer"},"cursor":{"type":"string"},"snippet_chars":{"type":"integer"},"request_id":{"type":"string"}}}),
+        ),
+        (
+            "board_projects",
+            "List board projects with post counts per authorized desktop; personal projects absent (not counted) for principals without that desktop.",
+            json!({"type":"object","additionalProperties":false,"properties":{"desktop":{"type":"string"},"desktops":{"type":"array","items":{"type":"string"}},"request_id":{"type":"string"}}}),
         ),
     ]
     .into_iter()
@@ -4347,6 +4384,11 @@ mod upstream_routing_tests {
             "directors_unarchive",
             "directors_move",
             "directors_rename",
+            "board_post",
+            "board_reply",
+            "board_read",
+            "board_search",
+            "board_projects",
         ] {
             assert!(is_upstream_tool(name), "{name} must proxy to the backend");
             assert!(tool_consent(name).is_some(), "{name} needs a consent entry");
@@ -4386,7 +4428,10 @@ mod upstream_routing_tests {
         ] {
             assert!(names.contains(&name), "{name} missing from catalog");
         }
-        assert_eq!(names.len(), 28); // 21 gateway + 7 store (integration)
+        for name in ["board_post", "board_reply", "board_read", "board_search", "board_projects"] {
+            assert!(names.contains(&name), "{name} missing from catalog");
+        }
+        assert_eq!(names.len(), 33); // 26 gateway + 7 store (integration)
     }
 
     #[test]
