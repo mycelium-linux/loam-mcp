@@ -1494,8 +1494,8 @@ fn extra_tool_entries() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "directors_list",
-            "List authorized durable Director lanes with bounded status.",
-            json!({"type":"object","properties":{"desktop":{"type":"string"},"limit":{"type":"integer"},"cursor":{"type":"string"}},"additionalProperties":true}),
+            "List authorized durable Director lanes with bounded status. Lifecycle overlay fields (desktop/project/display_name/is_archived/paused/lifecycle_revision) merged; archived excluded unless include_archived:true; desktop/project filter on merged lifecycle fields.",
+            json!({"type":"object","properties":{"desktop":{"type":"string"},"project":{"type":"string"},"include_archived":{"type":"boolean"},"limit":{"type":"integer"},"cursor":{"type":"string"}},"additionalProperties":true}),
         ),
         (
             "directors_get",
