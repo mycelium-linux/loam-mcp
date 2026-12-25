@@ -429,6 +429,16 @@ fn is_upstream_tool(name: &str) -> bool {
             | "directors_send"
             | "directors_provision"
             | "directors_scale"
+            | "agents_archive"
+            | "agents_unarchive"
+            | "agents_move"
+            | "agents_rename"
+            | "agents_pause"
+            | "agents_resume"
+            | "directors_archive"
+            | "directors_unarchive"
+            | "directors_move"
+            | "directors_rename"
             | "directors_capacity_state"
             | "directors_backlog_plan"
             | "directors_events"
@@ -510,6 +520,16 @@ fn tool_consent(name: &str) -> Option<(&'static str, &'static str, &'static str)
         "directors_capacity" => Some(("directors", "capacity", "write")),
         "directors_send" => Some(("directors", "send", "write")),
         "directors_provision" => Some(("directors", "provision", "write")),
+        "directors_archive" => Some(("directors", "archive", "write")),
+        "directors_unarchive" => Some(("directors", "unarchive", "write")),
+        "directors_move" => Some(("directors", "move", "write")),
+        "directors_rename" => Some(("directors", "rename", "write")),
+        "agents_archive" => Some(("agents", "archive", "write")),
+        "agents_unarchive" => Some(("agents", "unarchive", "write")),
+        "agents_move" => Some(("agents", "move", "write")),
+        "agents_rename" => Some(("agents", "rename", "write")),
+        "agents_pause" => Some(("agents", "pause", "write")),
+        "agents_resume" => Some(("agents", "resume", "write")),
         "directors_scale" => Some(("directors", "scale", "write")),
         "sessions_list" => Some(("sessions", "list", "read")),
         "sessions_search" => Some(("sessions", "search", "read")),
@@ -621,7 +641,22 @@ fn required_scope_for_tool(name: &str) -> &'static str {
         | "directors_provision"
         | "directors_inference_apply"
         | "directors_inference_rollback"
-        | "directors_inference_probe" => "mcp:dispatch",
+        | "directors_inference_probe"
+        // Lifecycle archive/move/rename/pause/resume mirror directors_pause
+        // and agents_send/create, which the backend scopes mcp:dispatch;
+        // the consent-write default (mcp:write) would make them unreachable
+        // for full_admin mycelium keys (same 2026-12-22 bug). Backend
+        // requiredScopeForTool must list these 10 as mcp:dispatch too.
+        | "directors_archive"
+        | "directors_unarchive"
+        | "directors_move"
+        | "directors_rename"
+        | "agents_archive"
+        | "agents_unarchive"
+        | "agents_move"
+        | "agents_rename"
+        | "agents_pause"
+        | "agents_resume" => "mcp:dispatch",
         "directors_assign" => "mcp:tasks:write",
         "agents_create"
         | "agents_create_native"
@@ -1506,6 +1541,56 @@ fn extra_tool_entries() -> Vec<(&'static str, &'static str, Value)> {
             "directors_provision",
             "Provision one durable Director lane registry entry and pinned worktree through the existing native director-lane-init path. No second scheduler.",
             json!({"type":"object","properties":{"director_id":{"type":"string"},"lane":{"type":"string"},"worktree":{"type":"string"},"context":{"type":"string"},"queue":{"type":"array","items":{"type":"string"}}},"required":["director_id","lane","worktree"]}),
+        ),
+        (
+            "agents_archive",
+            "Archive an agent session: sets is_archived flag only, state untouched, nothing deleted or closed. Excluded from default lists, visible with include_archived. CAS expected_revision + idempotency_key, authorized_by required, typed receipt.",
+            json!({"type":"object","additionalProperties":false,"properties":{"agent_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"},"authorized_by":{"type":"string"},"reason":{"type":"string"},"dry_run":{"type":"boolean"},"request_id":{"type":"string"}},"required":["agent_id","authorized_by"]}),
+        ),
+        (
+            "agents_unarchive",
+            "Unarchive an agent session: clears is_archived, restores default-list visibility. State untouched.",
+            json!({"type":"object","additionalProperties":false,"properties":{"agent_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"},"authorized_by":{"type":"string"},"reason":{"type":"string"},"dry_run":{"type":"boolean"},"request_id":{"type":"string"}},"required":["agent_id","authorized_by"]}),
+        ),
+        (
+            "agents_move",
+            "Move an agent session to a Desktop and/or project by writing canonical desktop/project fields on its record. Target desktop must be within principal desktops.",
+            json!({"type":"object","additionalProperties":false,"properties":{"agent_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"},"authorized_by":{"type":"string"},"reason":{"type":"string"},"dry_run":{"type":"boolean"},"request_id":{"type":"string"},"desktop":{"type":"string"},"project":{"type":["string","null"]}},"required":["agent_id","authorized_by"]}),
+        ),
+        (
+            "agents_rename",
+            "Rename an agent session display_name only; agent id and session identity unchanged.",
+            json!({"type":"object","additionalProperties":false,"properties":{"agent_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"},"authorized_by":{"type":"string"},"reason":{"type":"string"},"dry_run":{"type":"boolean"},"request_id":{"type":"string"},"display_name":{"type":"string"}},"required":["agent_id","authorized_by","display_name"]}),
+        ),
+        (
+            "agents_pause",
+            "Pause an agent session: stops new turns/refill without cancelling an in-flight turn (that is agents_interrupt).",
+            json!({"type":"object","additionalProperties":false,"properties":{"agent_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"},"authorized_by":{"type":"string"},"reason":{"type":"string"},"dry_run":{"type":"boolean"},"request_id":{"type":"string"}},"required":["agent_id","authorized_by"]}),
+        ),
+        (
+            "agents_resume",
+            "Resume a paused agent session.",
+            json!({"type":"object","additionalProperties":false,"properties":{"agent_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"},"authorized_by":{"type":"string"},"reason":{"type":"string"},"dry_run":{"type":"boolean"},"request_id":{"type":"string"}},"required":["agent_id","authorized_by"]}),
+        ),
+        (
+            "directors_archive",
+            "Archive a Director lane: sets is_archived flag only, lane state/backlog untouched, nothing deleted. Requires director write grant for the lane.",
+            json!({"type":"object","additionalProperties":false,"properties":{"director_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"},"authorized_by":{"type":"string"},"reason":{"type":"string"},"dry_run":{"type":"boolean"},"request_id":{"type":"string"}},"required":["director_id","authorized_by"]}),
+        ),
+        (
+            "directors_unarchive",
+            "Unarchive a Director lane: clears is_archived. Requires director write grant for the lane.",
+            json!({"type":"object","additionalProperties":false,"properties":{"director_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"},"authorized_by":{"type":"string"},"reason":{"type":"string"},"dry_run":{"type":"boolean"},"request_id":{"type":"string"}},"required":["director_id","authorized_by"]}),
+        ),
+        (
+            "directors_move",
+            "Move a Director lane to a Desktop and/or project by writing canonical desktop/project fields on its record (record.desktop was null; grouping stops being inferred). Requires director write grant.",
+            json!({"type":"object","additionalProperties":false,"properties":{"director_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"},"authorized_by":{"type":"string"},"reason":{"type":"string"},"dry_run":{"type":"boolean"},"request_id":{"type":"string"},"desktop":{"type":"string"},"project":{"type":["string","null"]}},"required":["director_id","authorized_by"]}),
+        ),
+        (
+            "directors_rename",
+            "Rename a Director lane display_name only; lane id unchanged. Requires director write grant.",
+            json!({"type":"object","additionalProperties":false,"properties":{"director_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"idempotency_key":{"type":"string"},"authorized_by":{"type":"string"},"reason":{"type":"string"},"dry_run":{"type":"boolean"},"request_id":{"type":"string"},"display_name":{"type":"string"}},"required":["director_id","authorized_by","display_name"]}),
         ),
     ]
     .into_iter()
@@ -4252,9 +4337,32 @@ mod upstream_routing_tests {
             "sessions_list",
             "capabilities_list",
             "spores_list",
+            "agents_archive",
+            "agents_unarchive",
+            "agents_move",
+            "agents_rename",
+            "agents_pause",
+            "agents_resume",
+            "directors_archive",
+            "directors_unarchive",
+            "directors_move",
+            "directors_rename",
         ] {
             assert!(is_upstream_tool(name), "{name} must proxy to the backend");
             assert!(tool_consent(name).is_some(), "{name} needs a consent entry");
+            if name.contains("_archive")
+                || name.contains("_unarchive")
+                || name.contains("_move")
+                || name.contains("_rename")
+                || name == "agents_pause"
+                || name == "agents_resume"
+            {
+                assert_eq!(
+                    required_scope_for_tool(name),
+                    "mcp:dispatch",
+                    "{name} must use the backend dispatch scope, not mcp:write"
+                );
+            }
         }
     }
 
@@ -4270,7 +4378,15 @@ mod upstream_routing_tests {
         let names: Vec<&str> = extra_tool_entries().iter().map(|(n, _, _)| *n).collect();
         assert!(names.contains(&"directors_assign"));
         assert!(names.contains(&"directors_send"));
-        assert_eq!(names.len(), 18); // 11 gateway + 7 store (integration)
+        for name in [
+            "agents_archive", "agents_unarchive", "agents_move",
+            "agents_rename", "agents_pause", "agents_resume",
+            "directors_archive", "directors_unarchive", "directors_move",
+            "directors_rename",
+        ] {
+            assert!(names.contains(&name), "{name} missing from catalog");
+        }
+        assert_eq!(names.len(), 28); // 21 gateway + 7 store (integration)
     }
 
     #[test]
