@@ -14,6 +14,20 @@
 //! with the caller's selected desktops) is enforced before any DB path is
 //! resolved, and one call only ever opens one Desktop's DB, so results can
 //! never merge across desktops.
+//!
+//! Token-compact contract (2026-12-25 optimization): `index_search` and
+//! `index_fetch` default to `format:"compact"` — short keys, a short
+//! resolvable handle (`<content-prefix-12>:<ordinal>`) instead of repeated
+//! 95-char chunk_ids, server-extracted evidence windows so most queries
+//! need no fetch, and a minimal envelope whose `tok` counts the actual
+//! compact payload chars/4. `format:"full"` is the legacy shape verbatim
+//! (legacy defaults included). Ranking adds an exact-term boost over the
+//! RRF score (entity/capitalized terms weighted) plus near-duplicate
+//! suppression by normalized-text hash, and `mode:"auto"` routes
+//! entity/identifier/quoted/short queries to lexical+boost and paraphrase
+//! to hybrid. Every index result also carries `mcp_content` with the
+//! compact JSON text once (see `with_mcp_content`), so the gateway
+//! envelope no longer pretty-prints a second copy.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -562,6 +576,12 @@ struct Hit {
     cosine: Option<f64>,
     semantic_rank: Option<usize>,
     score: f64,
+    /// Chunk text, fetched only for the top candidate pool (exact-term
+    /// boost, near-dupe hash, evidence extraction). Never serialized raw
+    /// by search; evidence windows are cut from it.
+    text: Option<String>,
+    /// Weighted fraction of distinct query terms present in text/path.
+    term_frac: f64,
 }
 
 fn title_of(path: &str) -> String {
@@ -689,6 +709,8 @@ fn lexical_hits(
                 cosine: None,
                 semantic_rank: None,
                 score: 0.0,
+                text: None,
+                term_frac: 0.0,
             })
         })
         .map_err(|e| IndexError::io(format!("lexical search: {e}"), json!({})))?;
@@ -790,6 +812,8 @@ fn semantic_hits(
                     cosine: None,
                     semantic_rank: None,
                     score: 0.0,
+                    text: None,
+                    term_frac: 0.0,
                 },
                 row.get::<_, i64>(11)?,
                 row.get::<_, Vec<u8>>(12)?,
@@ -852,7 +876,555 @@ fn pick_model(conn: &Connection, requested: Option<&str>) -> R<Option<String>> {
     }
 }
 
-fn hit_value(hit: &Hit, desktop: &str, fields: &[String]) -> Value {
+// ---------------------------------------------------------------------------
+// Compact contract helpers: format, handles, query terms, exact-term boost,
+// evidence windows, near-dupe keys, handle resolution.
+
+/// `format:"compact"` is the new default; `format:"full"` is the legacy
+/// shape (and legacy defaults) verbatim.
+fn compact_format(args: &Value) -> R<bool> {
+    match arg_str(args, "format") {
+        None | Some("compact") => Ok(true),
+        Some("full") => Ok(false),
+        Some(other) => Err(IndexError::invalid(
+            "format must be compact or full",
+            json!({"format": other}),
+        )),
+    }
+}
+
+/// Short resolvable handle: first 12 chars of the content_id hash segment
+/// plus the chunk ordinal, e.g. `074d28e19dd7:0` (<=24 chars for any
+/// realistic ordinal). `index_fetch`/`index_chain` resolve it by
+/// content-prefix + ordinal; ambiguity is a typed error, never a guess.
+fn handle_of(content_id: &str, ordinal: i64) -> String {
+    let segment = content_id.rsplit(':').next().unwrap_or(content_id);
+    let prefix: String = segment.chars().take(12).collect();
+    format!("{prefix}:{ordinal}")
+}
+
+fn round4(value: f64) -> f64 {
+    (value * 10_000.0).round() / 10_000.0
+}
+
+#[derive(Debug, Clone)]
+struct QTerm {
+    term: String,
+    weight: f64,
+    entity: bool,
+}
+
+const STOPWORDS: &[&str] = &[
+    "a", "an", "the", "of", "to", "in", "on", "for", "and", "or", "is", "are", "was", "were",
+    "how", "what", "when", "where", "why", "who", "does", "do", "did", "with", "from", "that",
+    "this", "it", "as", "at", "by", "be", "can", "i", "we", "you", "my", "our", "me", "about",
+];
+
+/// Distinct query terms with entity weighting. A term is an entity when it
+/// was quoted, contains an uppercase letter (names, acronyms, CamelCase),
+/// a digit, or identifier punctuation (`_`, internal `.`/`-`/`/`). Entity
+/// terms weigh 2x in the exact-term boost; stopwords are dropped unless
+/// quoted/entity. Order is first-appearance (phrase bonus uses it).
+fn parse_query_terms(q: &str) -> Vec<QTerm> {
+    let mut quoted: HashSet<String> = HashSet::new();
+    let mut rest = q;
+    while let Some(open) = rest.find('"') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('"') else { break };
+        for token in after[..close].split(|c: char| !c.is_alphanumeric() && c != '_') {
+            if !token.is_empty() {
+                quoted.insert(token.to_lowercase());
+            }
+        }
+        rest = &after[close + 1..];
+    }
+    let mut terms: Vec<QTerm> = Vec::new();
+    for raw in q.split(|c: char| c.is_whitespace()) {
+        let token = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '.');
+        if token.is_empty() {
+            continue;
+        }
+        let has_upper = token.chars().any(|c| c.is_uppercase());
+        let has_digit = token.chars().any(|c| c.is_ascii_digit());
+        let identifier = token.contains('_')
+            || token.trim_matches('.').contains('.')
+            || (token.contains('-') && has_digit);
+        // Split hyphenated/slashed words into searchable parts, but keep
+        // underscored identifiers whole (FTS tokenizes them whole too).
+        let parts: Vec<&str> = if token.contains('_') {
+            vec![token]
+        } else {
+            token
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect()
+        };
+        for part in parts {
+            let term = part.to_lowercase();
+            if term.chars().count() < 2 && !term.chars().any(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let entity = has_upper || has_digit || identifier || quoted.contains(&term);
+            if !entity && STOPWORDS.contains(&term.as_str()) {
+                continue;
+            }
+            if let Some(existing) = terms.iter_mut().find(|t| t.term == term) {
+                if entity && !existing.entity {
+                    existing.entity = true;
+                    existing.weight = 2.0;
+                }
+                continue;
+            }
+            terms.push(QTerm {
+                weight: if entity { 2.0 } else { 1.0 },
+                term,
+                entity,
+            });
+            if terms.len() >= 32 {
+                return terms;
+            }
+        }
+    }
+    terms
+}
+
+/// `mode:"auto"` routing: entity/identifier/caps/quoted or short queries
+/// go lexical (exact terms are the signal; hybrid promoted
+/// semantically-near chunks over exact-term chunks on F6/F7/P1-type
+/// queries), longer paraphrase/concept queries go hybrid. The exact-term
+/// boost applies on both routes.
+fn auto_mode(q: &str, terms: &[QTerm]) -> &'static str {
+    if q.contains('"') || terms.iter().any(|t| t.entity) || terms.len() <= 3 {
+        "lexical"
+    } else {
+        "hybrid"
+    }
+}
+
+fn text_tokens(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_lowercase())
+        .collect()
+}
+
+/// Weighted fraction of distinct query terms present in chunk text or
+/// path. Presence is token equality, a >=4-char prefix relation either
+/// way (burn/burning), or substring for identifier terms. A contiguous
+/// phrase match of the term sequence adds a capped bonus.
+fn term_frac(terms: &[QTerm], text: &str, path: &str) -> f64 {
+    if terms.is_empty() {
+        return 0.0;
+    }
+    let mut tokens = text_tokens(text);
+    tokens.extend(text_tokens(path));
+    let lower_text = text.to_lowercase();
+    let lower_path = path.to_lowercase();
+    let mut present_weight = 0.0;
+    let mut total_weight = 0.0;
+    for qterm in terms {
+        total_weight += qterm.weight;
+        let term = &qterm.term;
+        let present = tokens.contains(term)
+            || (term.len() >= 4
+                && tokens
+                    .iter()
+                    .any(|t| t.len() >= 4 && (t.starts_with(term.as_str()) || term.starts_with(t.as_str()))))
+            || (!term.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && (lower_text.contains(term.as_str()) || lower_path.contains(term.as_str())));
+        if present {
+            present_weight += qterm.weight;
+        }
+    }
+    let mut frac = present_weight / total_weight;
+    if terms.len() >= 2 {
+        let phrase = terms
+            .iter()
+            .map(|t| t.term.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let normalized: String = lower_text
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if normalized.contains(&phrase) || lower_path.replace(['/', '-', '_'], " ").contains(&phrase) {
+            frac = (frac + 0.2).min(1.0);
+        }
+    }
+    frac
+}
+
+/// Near-duplicate key: FNV-1a over the first 2048 chars of normalized text
+/// (lowercase, digit runs collapsed to `#`, punctuation dropped), so
+/// snapshot copies that differ only in timestamps/ids/numbers suppress
+/// beyond exact content_id dedupe. Short chunks return None (a shared
+/// boilerplate stub is not evidence of duplication).
+fn near_dupe_key(text: &str) -> Option<u64> {
+    let mut normalized = String::new();
+    let mut last_space = true;
+    let mut in_digits = false;
+    for c in text.chars() {
+        if normalized.len() >= 2048 {
+            break;
+        }
+        if c.is_ascii_digit() {
+            if !in_digits {
+                normalized.push('#');
+                in_digits = true;
+                last_space = false;
+            }
+        } else if c.is_alphanumeric() {
+            in_digits = false;
+            normalized.extend(c.to_lowercase());
+            last_space = false;
+        } else {
+            in_digits = false;
+            if !last_space {
+                normalized.push(' ');
+                last_space = true;
+            }
+        }
+    }
+    let normalized = normalized.trim();
+    if normalized.chars().count() < 256 {
+        return None;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in normalized.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    Some(hash)
+}
+
+/// Extract a minimal window around query-term occurrences. Picks the
+/// occurrence whose budget window covers the most weighted distinct
+/// terms, then trims to sentence-ish boundaries. Returns the evidence
+/// text plus its char offsets within the chunk. With no occurrence
+/// (semantic-only hit) the chunk head is returned. `collapse` squeezes
+/// whitespace for search evidence; fetch windows keep raw text.
+fn evidence_window(
+    text: &str,
+    terms: &[QTerm],
+    budget: usize,
+    collapse: bool,
+) -> Option<(String, usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    if len == 0 || budget == 0 {
+        return None;
+    }
+    let budget = budget.min(len.max(1));
+    // ASCII-lowered copy preserves byte offsets into the original.
+    let lowered: String = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let byte_to_char = |byte: usize| text[..byte.min(text.len())].chars().count();
+    // (char_start, char_end, weight, term_index)
+    let mut occurrences: Vec<(usize, usize, f64, usize)> = Vec::new();
+    for (index, qterm) in terms.iter().enumerate() {
+        let mut needles = vec![qterm.term.clone()];
+        if qterm.term.chars().count() >= 6 {
+            needles.push(
+                qterm
+                    .term
+                    .chars()
+                    .take(qterm.term.chars().count() - 2)
+                    .collect(),
+            );
+        }
+        for needle in needles {
+            let mut found = 0;
+            let mut from = 0;
+            while found < 32 {
+                let Some(pos) = lowered[from..].find(&needle) else { break };
+                let byte_start = from + pos;
+                occurrences.push((
+                    byte_to_char(byte_start),
+                    byte_to_char(byte_start + needle.len()),
+                    qterm.weight,
+                    index,
+                ));
+                found += 1;
+                from = byte_start + needle.len().max(1);
+            }
+            if found > 0 {
+                break;
+            }
+        }
+    }
+    let (mut start, mut end) = if occurrences.is_empty() {
+        (0, budget)
+    } else {
+        let mut best: Option<(f64, usize, usize)> = None;
+        for &(occ_start, _occ_end, _weight, _index) in &occurrences {
+            let win_start = occ_start.saturating_sub(budget / 3);
+            let win_end = (win_start + budget).min(len);
+            let win_start = win_end.saturating_sub(budget);
+            let mut seen: HashSet<usize> = HashSet::new();
+            let mut score = 0.0;
+            for &(s, _e, w, i) in &occurrences {
+                if s >= win_start && s < win_end && seen.insert(i) {
+                    score += w;
+                }
+            }
+            // Tie-break: earlier window wins (document order).
+            if best.map(|(b, _, _)| score > b).unwrap_or(true) {
+                best = Some((score, win_start, win_end));
+            }
+        }
+        let (_, s, e) = best.unwrap();
+        (s, e)
+    };
+    // Sentence-ish start: prefer beginning right after a sentence/line
+    // boundary shortly before the window start, without losing the term.
+    if start > 0 {
+        let floor = start.saturating_sub(80);
+        let mut boundary = None;
+        for i in floor..start {
+            if matches!(chars[i], '.' | '!' | '?' | '\n') {
+                boundary = Some(i + 1);
+            }
+        }
+        if let Some(b) = boundary {
+            if end - b <= budget + 80 {
+                start = b;
+                end = (start + budget).min(len);
+            }
+        }
+        // Never start mid-word.
+        while start < end && !chars[start].is_whitespace() && start > 0 && !chars[start - 1].is_whitespace() {
+            start += 1;
+        }
+    }
+    // Sentence-ish end: cut at the last sentence end in the back half of
+    // the window when one exists, else at a word boundary.
+    if end < len {
+        let mut sentence_end = None;
+        for i in (start + (end - start) / 2)..end {
+            if matches!(chars[i], '.' | '!' | '?') {
+                sentence_end = Some(i + 1);
+            }
+        }
+        if let Some(se) = sentence_end {
+            end = se;
+        } else {
+            while end > start && !chars[end - 1].is_whitespace() {
+                end -= 1;
+            }
+            if end == start {
+                end = (start + budget).min(len);
+            }
+        }
+    }
+    while start < end && chars[start].is_whitespace() {
+        start += 1;
+    }
+    while end > start && chars[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    if start >= end {
+        return None;
+    }
+    let raw: String = chars[start..end].iter().collect();
+    let body = if collapse {
+        raw.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        raw
+    };
+    let body = if collapse {
+        let prefix = if start > 0 { "…" } else { "" };
+        let suffix = if end < len { "…" } else { "" };
+        format!("{prefix}{body}{suffix}")
+    } else {
+        body
+    };
+    Some((body, start, end))
+}
+
+/// Fetch chunk text for a bounded candidate pool in one query.
+fn load_hit_texts(conn: &Connection, hits: &mut [Hit]) {
+    let ids: Vec<&str> = hits
+        .iter()
+        .filter(|h| h.text.is_none())
+        .map(|h| h.chunk_id.as_str())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!("SELECT chunk_id, text FROM chunks WHERE chunk_id IN ({placeholders})");
+    let mut texts: HashMap<String, String> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        let params: Vec<&dyn rusqlite::ToSql> =
+            ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        if let Ok(rows) = stmt.query_map(params.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (chunk_id, text) in rows.flatten() {
+                texts.entry(chunk_id).or_insert(text);
+            }
+        }
+    }
+    for hit in hits.iter_mut() {
+        if hit.text.is_none() {
+            hit.text = texts.remove(&hit.chunk_id);
+        }
+    }
+}
+
+fn ambiguous_handle(id: &str, matches: usize) -> IndexError {
+    IndexError::new(
+        -32602,
+        "ambiguous_handle",
+        format!("handle {id} matches {matches} chunks; pass more prefix characters or the full chunk_id"),
+        json!({"id": id, "matches": matches, "ambiguous": true}),
+    )
+}
+
+/// Resolve an id to a chunk_id: exact chunk_id, short handle
+/// (`<content-prefix>:<ordinal>`), or a unique chunk_id prefix. Returns
+/// None when nothing matches; ambiguity is a typed error.
+fn resolve_chunk_id(conn: &Connection, id: &str) -> R<Option<String>> {
+    let exact: Option<String> = conn
+        .query_row(
+            "SELECT chunk_id FROM chunks WHERE chunk_id = ?1 LIMIT 1",
+            rusqlite::params![id],
+            |row| row.get(0),
+        )
+        .ok();
+    if exact.is_some() {
+        return Ok(exact);
+    }
+    // Short handle: hex-ish prefix + ':' + ordinal.
+    if let Some((prefix, ordinal)) = id.rsplit_once(':') {
+        let prefix_ok = (6..=24).contains(&prefix.len())
+            && prefix.chars().all(|c| c.is_ascii_alphanumeric());
+        if prefix_ok {
+            if let Ok(ordinal) = ordinal.parse::<i64>() {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT DISTINCT chunk_id FROM chunks WHERE ordinal = ?1 \
+                         AND (substr(content_id, 1, ?2) = ?3 \
+                              OR substr(content_id, instr(content_id, ':') + 1, ?2) = ?3) \
+                         LIMIT 52",
+                    )
+                    .map_err(|e| IndexError::io(format!("prepare handle resolve: {e}"), json!({})))?;
+                let rows = stmt
+                    .query_map(
+                        rusqlite::params![ordinal, prefix.len() as i64, prefix],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(|e| IndexError::io(format!("handle resolve: {e}"), json!({})))?;
+                let matches: Vec<String> = rows.flatten().collect();
+                return match matches.len() {
+                    0 => Ok(None),
+                    1 => Ok(Some(matches[0].clone())),
+                    n => Err(ambiguous_handle(id, n)),
+                };
+            }
+        }
+    }
+    // Unique chunk_id prefix (instr, not LIKE: no wildcard surprises).
+    if id.len() >= 6
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'))
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT chunk_id FROM chunks WHERE instr(chunk_id, ?1) = 1 LIMIT 52",
+            )
+            .map_err(|e| IndexError::io(format!("prepare prefix resolve: {e}"), json!({})))?;
+        let rows = stmt
+            .query_map(rusqlite::params![id], |row| row.get::<_, String>(0))
+            .map_err(|e| IndexError::io(format!("prefix resolve: {e}"), json!({})))?;
+        let matches: Vec<String> = rows.flatten().collect();
+        return match matches.len() {
+            0 => Ok(None),
+            1 => Ok(Some(matches[0].clone())),
+            n => Err(ambiguous_handle(id, n)),
+        };
+    }
+    Ok(None)
+}
+
+/// Attach `mcp_content` carrying the compact JSON text once. The gateway's
+/// `tool_value_response` seam then emits that text as the MCP content and
+/// the same value (minus `mcp_content`) as structuredContent, instead of
+/// pretty-printing a second copy. Other tools never set this key and are
+/// unaffected.
+fn with_mcp_content(mut value: Value) -> Value {
+    if value.is_object() {
+        let text = value.to_string();
+        value["mcp_content"] = json!([{"type": "text", "text": text}]);
+    }
+    value
+}
+
+/// Compact hit: {p,h,s,o,sc,e?,es?} plus any extras named in `fields`
+/// (cid, chunk_id, tags, title, kind, media_type, updated_at_ms,
+/// components, cosine, bm25, term_frac, snippet, desktop, vfs_ref).
+fn compact_hit_value(
+    hit: &Hit,
+    desktop: &str,
+    fields: &[String],
+    evidence: Option<&(String, usize, usize)>,
+) -> Value {
+    let mut value = json!({
+        "p": hit.path,
+        "h": handle_of(&hit.content_id, hit.ordinal),
+        "s": [hit.start, hit.end],
+        "o": hit.ordinal,
+        "sc": round4(hit.score),
+    });
+    if hit.offsets_estimated {
+        value["est"] = json!(true);
+    }
+    if let Some((text, start, end)) = evidence {
+        value["e"] = json!(text);
+        value["es"] = json!([start, end]);
+    }
+    for field in fields {
+        match field.as_str() {
+            "cid" | "content_id" => value["cid"] = json!(hit.content_id),
+            "chunk_id" | "id" => value["chunk_id"] = json!(hit.chunk_id),
+            "tags" => value["tags"] = json!(hit.tags),
+            "title" => value["title"] = json!(hit.title),
+            "kind" => value["kind"] = json!(hit.kind),
+            "media_type" | "media" => value["media_type"] = json!(hit.media_type),
+            "updated_at_ms" | "updated" => value["updated_at_ms"] = json!(hit.updated_at_ms),
+            "components" | "score_components" => {
+                value["components"] = json!({
+                    "bm25": hit.bm25.map(round4),
+                    "lexical_rank": hit.lexical_rank,
+                    "cosine": hit.cosine.map(round4),
+                    "semantic_rank": hit.semantic_rank,
+                    "term_frac": round4(hit.term_frac),
+                })
+            }
+            "cosine" => value["cosine"] = json!(hit.cosine.map(round4)),
+            "bm25" => value["bm25"] = json!(hit.bm25.map(round4)),
+            "term_frac" => value["term_frac"] = json!(round4(hit.term_frac)),
+            "snippet" => {
+                if let Some(snippet) = &hit.snippet {
+                    value["snippet"] = json!(snippet);
+                }
+            }
+            "desktop" => value["desktop"] = json!(desktop),
+            "vfs_ref" => value["vfs_ref"] = json!(format!("vfs://{desktop}/{}", hit.path)),
+            _ => {}
+        }
+    }
+    value
+}
+
+
+fn hit_value(
+    hit: &Hit,
+    desktop: &str,
+    fields: &[String],
+    evidence: Option<&(String, usize, usize)>,
+) -> Value {
     let age_days = ((now_ms() - hit.updated_at_ms).max(0) as f64) / 86_400_000.0;
     let freshness = (-age_days / 180.0).exp();
     let mut value = json!({
@@ -882,6 +1454,15 @@ fn hit_value(hit: &Hit, desktop: &str, fields: &[String]) -> Value {
     if let Some(snippet) = &hit.snippet {
         value["snippet"] = json!(snippet);
     }
+    // Only present when evidence was explicitly requested in full format;
+    // the legacy shape is otherwise verbatim.
+    if let Some((text, start, end)) = evidence {
+        value["evidence"] = json!(text);
+        value["evidence_span"] = json!([start, end]);
+    }
+    if fields.iter().any(|f| f == "term_frac") {
+        value["term_frac"] = json!(round4(hit.term_frac));
+    }
     if !fields.is_empty() {
         if let Value::Object(map) = value {
             let keep: HashSet<&str> = fields.iter().map(String::as_str).collect();
@@ -902,19 +1483,33 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
     if q.chars().count() > 512 {
         return Err(IndexError::invalid("q is bounded to 512 characters", json!({})));
     }
-    let mode = arg_str(args, "mode").unwrap_or("hybrid");
-    if !matches!(mode, "hybrid" | "lexical" | "knn") {
+    let compact = compact_format(args)?;
+    // Default mode: compact routes via auto (entity->lexical+boost,
+    // paraphrase->hybrid); full keeps the legacy hybrid default verbatim.
+    let mode_requested = arg_str(args, "mode").unwrap_or(if compact { "auto" } else { "hybrid" });
+    if !matches!(mode_requested, "auto" | "hybrid" | "lexical" | "knn") {
         return Err(IndexError::invalid(
-            "mode must be hybrid, lexical, or knn",
-            json!({"mode": mode}),
+            "mode must be auto, hybrid, lexical, or knn",
+            json!({"mode": mode_requested}),
         ));
     }
-    let limit = arg_i64(args, "limit", 10, 1, 50) as usize;
+    let terms = parse_query_terms(q);
+    let mode = if mode_requested == "auto" {
+        auto_mode(q, &terms)
+    } else {
+        mode_requested
+    };
+    // Defaults: compact limit 5 / max_tokens 600 / evidence 240 chars;
+    // full keeps legacy limit 10 / max_tokens 2000 / no evidence.
+    let limit = arg_i64(args, "limit", if compact { 5 } else { 10 }, 1, 50) as usize;
     let offset = arg_str(args, "cursor")
         .and_then(|c| c.parse::<usize>().ok())
         .unwrap_or(0);
     let snippet_chars = arg_i64(args, "snippet_chars", 0, 0, 1000);
-    let max_tokens = arg_i64(args, "max_tokens", 2000, 128, 16000) as usize;
+    let evidence_chars =
+        arg_i64(args, "evidence_chars", if compact { 240 } else { 0 }, 0, 2000) as usize;
+    let max_tokens =
+        arg_i64(args, "max_tokens", if compact { 600 } else { 2000 }, 128, 16000) as usize;
     let kinds = arg_str_list(args, "kinds", 8);
     let fields = arg_str_list(args, "fields", 24);
     let since_ms = args.get("since_ms").and_then(Value::as_i64);
@@ -1014,15 +1609,36 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
         let age_days = ((now_ms() - hit.updated_at_ms).max(0) as f64) / 86_400_000.0;
         hit.score = rrf * (0.85 + 0.15 * (-age_days / 180.0).exp());
     }
-    hits.sort_by(|a, b| {
+    let by_score = |a: &Hit, b: &Hit| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.chunk_id.cmp(&b.chunk_id))
-    });
+    };
+    hits.sort_by(by_score);
 
-    // Dedupe by content_id: best chunk wins, copies counted.
+    // Exact-term boost + near-dupe keys need chunk text; fetch it for the
+    // top candidate pool only (page hits beyond the pool fetch on demand
+    // for evidence below). Boost: score *= 1 + 1.5 * weighted term
+    // fraction, so an all-terms chunk beats a semantically-near chunk
+    // missing the entity (the F6/F7/P1 hybrid regression). Pure knn is
+    // exempt: the caller asked for cosine order explicitly.
+    let enrich = hits.len().min(256);
+    load_hit_texts(&conn, &mut hits[..enrich]);
+    if mode != "knn" && !terms.is_empty() {
+        for hit in hits[..enrich].iter_mut() {
+            if let Some(text) = &hit.text {
+                hit.term_frac = term_frac(&terms, text, &hit.path);
+                hit.score *= 1.0 + 1.5 * hit.term_frac;
+            }
+        }
+        hits.sort_by(by_score);
+    }
+
+    // Dedupe by content_id, then near-duplicates by normalized-text hash
+    // prefix: best chunk wins, copies counted.
     let mut seen_content: HashSet<String> = HashSet::new();
+    let mut seen_near_dupe: HashSet<u64> = HashSet::new();
     let mut deduped: Vec<Hit> = Vec::new();
     let mut duplicates = 0usize;
     for hit in hits {
@@ -1030,22 +1646,111 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
             duplicates += 1;
             continue;
         }
+        if let Some(key) = hit.text.as_deref().and_then(near_dupe_key) {
+            if !seen_near_dupe.insert(key) {
+                duplicates += 1;
+                continue;
+            }
+        }
         deduped.push(hit);
     }
     let total = deduped.len();
-    let page: Vec<Hit> = deduped.into_iter().skip(offset).take(limit).collect();
+    let mut page: Vec<Hit> = deduped.into_iter().skip(offset).take(limit).collect();
     let next_cursor = if offset + page.len() < total {
         Some((offset + page.len()).to_string())
     } else {
         None
     };
+    if evidence_chars > 0 {
+        load_hit_texts(&conn, &mut page);
+    }
+    // Evidence: top hit gets the full budget, the rest half, so the
+    // answer usually arrives without a fetch.
+    let evidence_for = |hit: &Hit, rank: usize| -> Option<(String, usize, usize)> {
+        if evidence_chars == 0 {
+            return None;
+        }
+        let budget = if rank == 0 {
+            evidence_chars
+        } else {
+            (evidence_chars / 2).max(40)
+        };
+        hit.text
+            .as_deref()
+            .and_then(|text| evidence_window(text, &terms, budget, true))
+    };
 
-    // Server-enforced token budget by ranked truncation (~4 chars/token).
+    let meta = meta_map(&conn);
+    let generation = meta.get("generation").and_then(|v| v.parse::<i64>().ok());
+    if compact {
+        // Server-enforced token budget by ranked truncation over the
+        // actual compact payload (~4 chars/token, envelope included).
+        let mut values = Vec::new();
+        let mut chars = 160usize; // envelope keys/desktop/mode/gen/total/tok
+        let mut truncated = false;
+        for (rank, hit) in page.iter().enumerate() {
+            let evidence = evidence_for(hit, rank);
+            let value = compact_hit_value(hit, &desktop.id, &fields, evidence.as_ref());
+            let len = value.to_string().len() + 1;
+            if !values.is_empty() && (chars + len) / 4 > max_tokens {
+                truncated = true;
+                break;
+            }
+            chars += len;
+            values.push(value);
+        }
+        // Effective mode is reported, never the requested one dressed up:
+        // hybrid/auto that degraded to lexical says lexical, sem:false.
+        let effective_mode = if mode == "hybrid" && !semantic_available {
+            "lexical"
+        } else {
+            mode
+        };
+        let mut envelope = json!({
+            "desktop": desktop.id,
+            "mode": effective_mode,
+            "sem": semantic_available,
+            "total": total,
+            "trunc": truncated,
+            "tok": 0,
+            "hits": values,
+        });
+        if let Some(generation) = generation {
+            envelope["gen"] = json!(generation);
+        }
+        if mode_requested == "auto" {
+            envelope["req"] = json!("auto");
+        }
+        if let Some(next) = &next_cursor {
+            envelope["next"] = json!(next);
+        }
+        if fields.iter().any(|f| f == "semantic") {
+            envelope["semantic"] = json!({
+                "available": semantic_available,
+                "model": model,
+                "vectors": vectors_total,
+                "source": semantic_source,
+                "reason": semantic_reason,
+            });
+        }
+        if fields.iter().any(|f| f == "duplicates_suppressed") {
+            envelope["duplicates_suppressed"] = json!(duplicates);
+        }
+        // tok counts the actual compact payload chars/4 (structured value;
+        // the mcp_content text is the same bytes once more on the wire).
+        let tok = envelope.to_string().len() / 4;
+        envelope["tok"] = json!(tok);
+        return Ok(envelope);
+    }
+
+    // Full format: legacy envelope verbatim (evidence/mode_effective only
+    // appear when the caller explicitly asked for the new behavior).
     let mut values = Vec::new();
     let mut chars = 0usize;
     let mut truncated = false;
-    for hit in &page {
-        let value = hit_value(hit, &desktop.id, &fields);
+    for (rank, hit) in page.iter().enumerate() {
+        let evidence = evidence_for(hit, rank);
+        let value = hit_value(hit, &desktop.id, &fields, evidence.as_ref());
         let len = value.to_string().len();
         if !values.is_empty() && (chars + len) / 4 > max_tokens {
             truncated = true;
@@ -1054,13 +1759,11 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
         chars += len;
         values.push(value);
     }
-
-    let meta = meta_map(&conn);
-    Ok(json!({
+    let mut envelope = json!({
         "provider": "soil:index",
         "desktop": desktop.id,
         "q": q,
-        "mode": mode,
+        "mode": mode_requested,
         "semantic": {
             "available": semantic_available,
             "model": model,
@@ -1070,6 +1773,8 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
             "embedder_dimension": embedder_dimension,
             "reason": if semantic_available {
                 Value::Null
+            } else if mode == "lexical" && mode_requested == "auto" {
+                json!("mode auto routed to lexical (entity/identifier/short query); semantic ranking not requested")
             } else if mode == "lexical" {
                 json!("mode lexical: semantic ranking not requested")
             } else {
@@ -1085,16 +1790,21 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
         "receipt": {
             "desktop": desktop.id,
             "root": desktop.root.display().to_string(),
-            "generation": meta.get("generation").and_then(|v| v.parse::<i64>().ok()),
+            "generation": generation,
             "rebuilt_at_ms": meta.get("rebuilt_at_ms").and_then(|v| v.parse::<i64>().ok()),
         },
-    }))
+    });
+    if mode_requested == "auto" {
+        envelope["mode_effective"] = json!(mode);
+    }
+    Ok(envelope)
 }
 
 // ---------------------------------------------------------------------------
 // index_fetch: the only full-text path, hard-capped.
 
 fn index_fetch(args: &Value, desktop: &Desktop) -> R<Value> {
+    let compact = compact_format(args)?;
     let ids = arg_str_list(args, "ids", 50);
     let spans = args
         .get("spans")
@@ -1107,13 +1817,33 @@ fn index_fetch(args: &Value, desktop: &Desktop) -> R<Value> {
             json!({"desktop": desktop.id}),
         ));
     }
-    let max_chars = arg_i64(args, "max_chars", 32768, 256, 65536) as usize;
+    // Defaults: compact max_chars 600 (window-sized), full keeps the
+    // legacy 32768. Explicit values honored up to the 65536 hard cap;
+    // max_chars is a total budget across items, as legacy.
+    let max_chars = if compact {
+        arg_i64(args, "max_chars", 600, 64, 65536)
+    } else {
+        arg_i64(args, "max_chars", 32768, 256, 65536)
+    } as usize;
     let fields = arg_str_list(args, "fields", 24);
+    // `around:"terms"` extracts the window around those terms instead of
+    // the chunk head, in both formats.
+    let around_terms = arg_str(args, "around")
+        .map(parse_query_terms)
+        .unwrap_or_default();
     let (conn, _path) = open_index(desktop)?;
     let schema = schema(&conn);
 
-    let mut wanted: Vec<(String, Option<(i64, i64)>)> =
-        ids.iter().map(|id| (id.clone(), None)).collect();
+    // ids may be full chunk_ids, short handles, or unique prefixes.
+    // Ambiguity is a typed error for the whole call, never a guess.
+    let mut missing: Vec<String> = Vec::new();
+    let mut wanted: Vec<(String, Option<(i64, i64)>)> = Vec::new();
+    for id in &ids {
+        match resolve_chunk_id(&conn, id)? {
+            Some(chunk_id) => wanted.push((chunk_id, None)),
+            None => missing.push(id.clone()),
+        }
+    }
     for span in spans.iter().take(50) {
         let Some(path) = span.get("path").and_then(Value::as_str) else { continue };
         let start = span.get("start").and_then(Value::as_i64).unwrap_or(0);
@@ -1145,10 +1875,13 @@ fn index_fetch(args: &Value, desktop: &Desktop) -> R<Value> {
     }
 
     let mut items = Vec::new();
-    let mut missing = Vec::new();
     let mut used = 0usize;
     let mut truncated = false;
     for (chunk_id, span) in wanted.iter().take(100) {
+        if used >= max_chars {
+            truncated = true;
+            break;
+        }
         let row = conn.query_row(
             &format!(
                 "SELECT c.path, c.content_id, c.ordinal, {start}, {end}, c.text, \
@@ -1194,54 +1927,125 @@ fn index_fetch(args: &Value, desktop: &Desktop) -> R<Value> {
         // mis-sliced.
         let mut body = text;
         let mut sliced = false;
+        let mut body_offset_chars = 0usize;
         if let Some((span_start, span_end)) = span {
             if !schema.estimated {
                 let from = (*span_start - start).clamp(0, body.len() as i64) as usize;
                 let to = (*span_end - start).clamp(from as i64, body.len() as i64) as usize;
-                body = body
-                    .get(from..to)
-                    .unwrap_or(&body)
-                    .to_string();
-                sliced = true;
+                if let Some(slice) = body.get(from..to) {
+                    body_offset_chars = body[..from].chars().count();
+                    body = slice.to_string();
+                    sliced = true;
+                }
             }
         }
-        if used + body.chars().count() > max_chars {
-            let room = max_chars.saturating_sub(used);
-            body = body.chars().take(room).collect();
+        let room = max_chars - used;
+        let body_chars = body.chars().count();
+        let (returned, win_start, win_end) = if !around_terms.is_empty() {
+            match evidence_window(&body, &around_terms, room, false) {
+                Some((window, ws, we)) => (window, ws, we),
+                None => (String::new(), 0, 0),
+            }
+        } else if body_chars > room {
+            (body.chars().take(room).collect(), 0, room)
+        } else {
+            (body.clone(), 0, body_chars)
+        };
+        let item_truncated = win_end - win_start < body_chars;
+        if item_truncated {
             truncated = true;
         }
-        used += body.chars().count();
-        let mut item = json!({
-            "id": chunk_id,
-            "chunk_id": chunk_id,
-            "desktop": desktop.id,
-            "path": path,
-            "vfs_ref": format!("vfs://{}/{}", desktop.id, path),
-            "content_id": content_id,
-            "title": title_of(&path),
-            "span": {"path": path, "content_id": content_id, "start": start,
-                     "end": end, "ordinal": ordinal,
-                     "offsets_estimated": schema.estimated, "sliced": sliced},
-            "tags": tags,
-            "kind": kind,
-            "media_type": media_type,
-            "updated_at_ms": updated,
-            "text": body,
-        });
-        if !fields.is_empty() {
-            if let Value::Object(map) = item {
-                let keep: HashSet<&str> = fields.iter().map(String::as_str).collect();
-                item = Value::Object(
-                    map.into_iter()
-                        .filter(|(k, _)| keep.contains(k.as_str()) || k == "id")
-                        .collect(),
-                );
+        used += returned.chars().count();
+        if compact {
+            // s is the span of the returned text (char offsets from the
+            // chunk span start); an untouched whole chunk keeps its exact
+            // legacy span end.
+            let span_value = if !item_truncated && !sliced && around_terms.is_empty() {
+                json!([start, end])
+            } else {
+                json!([
+                    start + (body_offset_chars + win_start) as i64,
+                    start + (body_offset_chars + win_end) as i64
+                ])
+            };
+            let mut item = json!({
+                "h": handle_of(&content_id, ordinal),
+                "p": path,
+                "s": span_value,
+                "t": returned,
+                "trunc": item_truncated,
+            });
+            if schema.estimated {
+                item["est"] = json!(true);
             }
+            for field in &fields {
+                match field.as_str() {
+                    "cid" | "content_id" => item["cid"] = json!(content_id),
+                    "chunk_id" | "id" => item["chunk_id"] = json!(chunk_id),
+                    "tags" => item["tags"] = json!(tags),
+                    "title" => item["title"] = json!(title_of(&path)),
+                    "kind" => item["kind"] = json!(kind),
+                    "media_type" | "media" => item["media_type"] = json!(media_type),
+                    "updated_at_ms" | "updated" => item["updated_at_ms"] = json!(updated),
+                    "ordinal" | "o" => item["o"] = json!(ordinal),
+                    "desktop" => item["desktop"] = json!(desktop.id),
+                    "vfs_ref" => {
+                        item["vfs_ref"] = json!(format!("vfs://{}/{}", desktop.id, path))
+                    }
+                    _ => {}
+                }
+            }
+            items.push(item);
+        } else {
+            let mut item = json!({
+                "id": chunk_id,
+                "chunk_id": chunk_id,
+                "desktop": desktop.id,
+                "path": path,
+                "vfs_ref": format!("vfs://{}/{}", desktop.id, path),
+                "content_id": content_id,
+                "title": title_of(&path),
+                "span": {"path": path, "content_id": content_id, "start": start,
+                         "end": end, "ordinal": ordinal,
+                         "offsets_estimated": schema.estimated, "sliced": sliced},
+                "tags": tags,
+                "kind": kind,
+                "media_type": media_type,
+                "updated_at_ms": updated,
+                "text": returned,
+            });
+            if !around_terms.is_empty() {
+                item["window"] = json!([
+                    start + (body_offset_chars + win_start) as i64,
+                    start + (body_offset_chars + win_end) as i64
+                ]);
+            }
+            if !fields.is_empty() {
+                if let Value::Object(map) = item {
+                    let keep: HashSet<&str> = fields.iter().map(String::as_str).collect();
+                    item = Value::Object(
+                        map.into_iter()
+                            .filter(|(k, _)| keep.contains(k.as_str()) || k == "id")
+                            .collect(),
+                    );
+                }
+            }
+            items.push(item);
         }
-        items.push(item);
-        if truncated {
-            break;
+    }
+    if compact {
+        let mut envelope = json!({
+            "desktop": desktop.id,
+            "items": items,
+            "trunc": truncated,
+            "tok": 0,
+        });
+        if !missing.is_empty() {
+            envelope["missing"] = json!(missing);
         }
+        let tok = envelope.to_string().len() / 4;
+        envelope["tok"] = json!(tok);
+        return Ok(envelope);
     }
     Ok(json!({
         "provider": "soil:index",
@@ -1267,7 +2071,15 @@ fn index_chain(args: &Value, desktop: &Desktop) -> R<Value> {
     let (conn, _path) = open_index(desktop)?;
     let schema = schema(&conn);
 
-    // Resolve id as chunk_id, then path, then content_id.
+    // Resolve id as chunk_id/handle/prefix, then path, then content_id.
+    let id_owned;
+    let id = match resolve_chunk_id(&conn, id)? {
+        Some(chunk_id) => {
+            id_owned = chunk_id;
+            id_owned.as_str()
+        }
+        None => id,
+    };
     let resolved = conn
         .query_row(
             "SELECT path, content_id FROM chunks WHERE chunk_id = ?1",
@@ -1682,10 +2494,14 @@ pub fn call(
             .filter(|d| allowed.iter().any(|a| a == &d.id))
             .map(state_value)
             .collect();
-        return Ok(json!({"provider": "soil:index", "desktops": states}));
+        return Ok(with_mcp_content(
+            json!({"provider": "soil:index", "desktops": states}),
+        ));
     }
     let desktop = resolve_desktop(args, principal, principals_json, selected_desktops)?;
-    match name {
+    // Every index result carries mcp_content (compact JSON text once);
+    // see with_mcp_content. Errors keep the typed rpc_error shape.
+    let result = match name {
         "index_search" => index_search(args, &desktop),
         "index_fetch" => index_fetch(args, &desktop),
         "index_chain" => index_chain(args, &desktop),
@@ -1695,7 +2511,8 @@ pub fn call(
             format!("unknown index tool {other}"),
             json!({}),
         )),
-    }
+    };
+    result.map(with_mcp_content)
 }
 
 #[cfg(test)]
@@ -1728,5 +2545,301 @@ mod embedder_tests {
             "model2vec:/home/ajmwagar/.local/share/loam/models/potion-base-8M"
         ));
         assert!(!model_matches("model2vec:/x", "remote:other"));
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+
+    fn hit(path: &str, content_id: &str, ordinal: i64) -> Hit {
+        Hit {
+            chunk_id: format!("{content_id}:{ordinal}:0123456789abcdef"),
+            path: path.to_string(),
+            content_id: content_id.to_string(),
+            ordinal,
+            start: ordinal * 4096,
+            end: ordinal * 4096 + 2000,
+            offsets_estimated: false,
+            title: title_of(path),
+            tags: vec!["t".to_string()],
+            kind: "file".to_string(),
+            media_type: "text/markdown".to_string(),
+            updated_at_ms: 0,
+            snippet: None,
+            bm25: Some(-9.123456),
+            lexical_rank: Some(0),
+            cosine: Some(0.5),
+            semantic_rank: Some(1),
+            score: 0.0250539471,
+            text: None,
+            term_frac: 1.0,
+        }
+    }
+
+    #[test]
+    fn handle_is_short_and_stable() {
+        let h = handle_of(
+            "blake3:074d28e19dd73d09e8ef179e6dc94261a94c382f879ba29fa3410bd53073f37b",
+            943,
+        );
+        assert_eq!(h, "074d28e19dd7:943");
+        assert!(h.len() <= 24);
+    }
+
+    #[test]
+    fn compact_hit_shape_short_keys_only() {
+        let hit = hit(
+            "projects/x.md",
+            "blake3:074d28e19dd73d09e8ef179e6dc94261a94c382f879ba29fa3410bd53073f37b",
+            2,
+        );
+        let evidence = ("…the answer is here…".to_string(), 10usize, 30usize);
+        let value = compact_hit_value(&hit, "fpl", &[], Some(&evidence));
+        let keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, vec!["e", "es", "h", "o", "p", "s", "sc"]);
+        assert_eq!(value["sc"], json!(0.0251));
+        assert_eq!(value["s"], json!([8192, 10192]));
+        // Extras only when named in fields.
+        let value = compact_hit_value(
+            &hit,
+            "fpl",
+            &["cid".to_string(), "components".to_string()],
+            None,
+        );
+        assert!(value["cid"].as_str().unwrap().starts_with("blake3:"));
+        assert_eq!(value["components"]["term_frac"], json!(1.0));
+        assert!(value.get("e").is_none());
+        assert!(value.get("tags").is_none());
+    }
+
+    #[test]
+    fn auto_routing_entity_vs_paraphrase() {
+        let q = "James Merrill sharing boundary";
+        assert_eq!(auto_mode(q, &parse_query_terms(q)), "lexical");
+        let q = "\"Package A\" pilot price";
+        assert_eq!(auto_mode(q, &parse_query_terms(q)), "lexical");
+        let q = "soil-index.sqlite3 generation";
+        assert_eq!(auto_mode(q, &parse_query_terms(q)), "lexical");
+        let q = "solar Victron refit";
+        assert_eq!(auto_mode(q, &parse_query_terms(q)), "lexical");
+        let q = "stop agents burning money when work stalls";
+        assert_eq!(auto_mode(q, &parse_query_terms(q)), "hybrid");
+        let q = "how do agents find and talk to each other";
+        assert_eq!(auto_mode(q, &parse_query_terms(q)), "hybrid");
+    }
+
+    #[test]
+    fn term_frac_weights_entities_and_phrase() {
+        let terms = parse_query_terms("James Merrill sharing boundary");
+        let all = term_frac(
+            &terms,
+            "James Merrill sharing boundary is FPL plus Mycelium only.",
+            "notes/x.md",
+        );
+        assert_eq!(all, 1.0);
+        let none = term_frac(&terms, "a robbery report from Auburn", "raw/x.html");
+        assert_eq!(none, 0.0);
+        // Entity terms weigh double: Merrill alone is 2/(2+2+1+1).
+        let partial = term_frac(&terms, "Merrill attended", "notes/y.md");
+        assert!((partial - 2.0 / 6.0).abs() < 1e-9);
+        // Prefix relation counts (burn ~ burning).
+        let terms = parse_query_terms("burning money stalls");
+        assert!(term_frac(&terms, "agents burn money and stall", "a.md") > 0.9);
+    }
+
+    #[test]
+    fn evidence_window_centers_on_terms_within_budget() {
+        let filler = "lorem ipsum dolor sit amet ".repeat(40);
+        let text = format!(
+            "{filler}The sharing boundary for James Merrill is FPL and Mycelium desktops only, never personal. {filler}"
+        );
+        let terms = parse_query_terms("James Merrill sharing boundary");
+        let (evidence, start, end) = evidence_window(&text, &terms, 240, true).unwrap();
+        assert!(evidence.contains("Merrill"), "{evidence}");
+        assert!(evidence.contains("boundary"), "{evidence}");
+        assert!(end - start <= 240 + 80, "{}..{}", start, end);
+        assert!(evidence.chars().count() <= 242);
+        // No-term hit falls back to the chunk head.
+        let (head, start, _) = evidence_window(&text, &parse_query_terms("zzzqqq"), 120, true).unwrap();
+        assert_eq!(start, 0);
+        assert!(head.starts_with("lorem"));
+        // Raw mode preserves text (fetch windows).
+        let (raw, _, _) = evidence_window("a  b\n\nMerrill here", &terms, 600, false).unwrap();
+        assert!(raw.contains("a  b\n\nMerrill"));
+    }
+
+    #[test]
+    fn near_dupe_key_ignores_numbers() {
+        let a = format!("snapshot taken at 1798169877942 with {} entries {}", 7106, "alpha ".repeat(80));
+        let b = format!("snapshot taken at 1798169999999 with {} entries {}", 7200, "alpha ".repeat(80));
+        assert_eq!(near_dupe_key(&a), near_dupe_key(&b));
+        let c = format!("completely different {}", "omega ".repeat(80));
+        assert_ne!(near_dupe_key(&a), near_dupe_key(&c));
+        assert_eq!(near_dupe_key("short stub"), None);
+    }
+
+    fn test_db() -> (Desktop, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "soil-index-compact-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let db_dir = root.join(".fungos");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let conn = Connection::open(db_dir.join("soil-index.sqlite3")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT, value TEXT);
+             INSERT INTO meta VALUES ('ready','1'),('generation','7');
+             CREATE TABLE entries (path TEXT, content_id TEXT, kind TEXT,
+               media_type TEXT, updated_at_ms INTEGER, version INTEGER, size INTEGER);
+             CREATE TABLE chunks (chunk_id TEXT, path TEXT, content_id TEXT,
+               ordinal INTEGER, span_start INTEGER, span_end INTEGER, text TEXT);
+             CREATE VIRTUAL TABLE chunks_fts USING fts5(chunk_id, path, text);
+             CREATE TABLE vectors (chunk_id TEXT, model TEXT, dimension INTEGER,
+               vector BLOB, norm REAL);",
+        )
+        .unwrap();
+        let docs = [
+            (
+                "notes/merrill.md",
+                "blake3:aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66660000111122223333",
+                "The sharing boundary for James Merrill is FPL and Mycelium desktops only, never personal data. ".repeat(6),
+            ),
+            (
+                "raw/robbery.html",
+                "blake3:bbbb1111bbbb2222cccc3333dddd4444eeee5555ffff66660000111122223333",
+                "A robbery report mentioning sharing a boundary line between counties. ".repeat(6),
+            ),
+            // Same 12-char content prefix as merrill.md at the same ordinal:
+            // its handle must resolve ambiguously, never guess.
+            (
+                "notes/twin.md",
+                "blake3:aaaa1111bbbb9999cccc3333dddd4444eeee5555ffff66660000111122223333",
+                "Twin document about sailboats and marinas on the sound. ".repeat(6),
+            ),
+        ];
+        for (path, content_id, text) in &docs {
+            let chunk_id = format!("{content_id}:0:0123456789abcdef");
+            conn.execute(
+                "INSERT INTO entries VALUES (?1,?2,'file','text/markdown',0,1,?3)",
+                rusqlite::params![path, content_id, text.len() as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chunks VALUES (?1,?2,?3,0,0,?4,?5)",
+                rusqlite::params![chunk_id, path, content_id, text.len() as i64, text],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chunks_fts VALUES (?1,?2,?3)",
+                rusqlite::params![chunk_id, path, text],
+            )
+            .unwrap();
+        }
+        (
+            Desktop {
+                id: "fpl".to_string(),
+                root: root.clone(),
+            },
+            root,
+        )
+    }
+
+    #[test]
+    fn search_compact_default_and_full_legacy() {
+        let (desktop, root) = test_db();
+        let args = json!({"q": "James Merrill sharing boundary", "desktop": "fpl"});
+        let value = index_search(&args, &desktop).unwrap();
+        // Compact envelope, auto routed to lexical, evidence present,
+        // exact-term hit first despite the robbery doc sharing two terms.
+        assert_eq!(value["mode"], json!("lexical"));
+        assert_eq!(value["req"], json!("auto"));
+        assert_eq!(value["gen"], json!(7));
+        assert_eq!(value["sem"], json!(false));
+        let hits = value["hits"].as_array().unwrap();
+        assert_eq!(hits[0]["p"], json!("notes/merrill.md"));
+        assert!(hits[0]["e"].as_str().unwrap().contains("Merrill"));
+        assert!(hits[0]["h"].as_str().unwrap().len() <= 24);
+        assert!(value.get("provider").is_none());
+        assert!(value.get("receipt").is_none());
+        // tok counts the actual compact payload chars/4.
+        let payload = value.to_string().len();
+        assert!((value["tok"].as_u64().unwrap() as usize) * 4 <= payload);
+        assert!(payload / 4 - (value["tok"].as_u64().unwrap() as usize) <= 2);
+
+        // evidence_chars:0 disables evidence.
+        let args = json!({"q": "James Merrill sharing boundary", "evidence_chars": 0});
+        let value = index_search(&args, &desktop).unwrap();
+        assert!(value["hits"][0].get("e").is_none());
+
+        // Full format is the legacy shape with legacy defaults.
+        let args = json!({"q": "James Merrill sharing boundary", "format": "full"});
+        let value = index_search(&args, &desktop).unwrap();
+        assert_eq!(value["provider"], json!("soil:index"));
+        assert_eq!(value["mode"], json!("hybrid"));
+        assert!(value["receipt"]["generation"] == json!(7));
+        let hit0 = &value["hits"][0];
+        assert_eq!(hit0["path"], json!("notes/merrill.md"));
+        assert!(hit0["chunk_id"].as_str().unwrap().len() > 60);
+        assert!(hit0["score_components"]["bm25"].is_number());
+        assert!(hit0.get("evidence").is_none());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn fetch_handle_window_and_ambiguity() {
+        let (desktop, root) = test_db();
+        // Unique handle resolves; compact default caps at 600 chars.
+        let args = json!({"ids": ["bbbb1111bbbb:0"]});
+        let value = index_fetch(&args, &desktop).unwrap();
+        let item = &value["items"][0];
+        assert_eq!(item["p"], json!("raw/robbery.html"));
+        assert_eq!(item["h"], json!("bbbb1111bbbb:0"));
+        assert!(item["t"].as_str().unwrap().chars().count() <= 600);
+        assert!(value.get("provider").is_none());
+
+        // around extracts the term window, not the chunk head.
+        let args = json!({
+            "ids": ["blake3:aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66660000111122223333:0:0123456789abcdef"],
+            "around": "never personal",
+            "max_chars": 120,
+        });
+        let value = index_fetch(&args, &desktop).unwrap();
+        let item = &value["items"][0];
+        assert!(item["t"].as_str().unwrap().contains("personal"));
+        assert_eq!(item["trunc"], json!(true));
+
+        // Ambiguous handle is a typed error, never a guess.
+        let args = json!({"ids": ["aaaa1111bbbb:0"]});
+        let error = index_fetch(&args, &desktop).unwrap_err();
+        assert_eq!(error.kind, "ambiguous_handle");
+
+        // Missing handle is reported, not fatal.
+        let args = json!({"ids": ["ffff0000ffff:3"]});
+        let value = index_fetch(&args, &desktop).unwrap();
+        assert_eq!(value["missing"], json!(["ffff0000ffff:3"]));
+        assert_eq!(value["items"].as_array().unwrap().len(), 0);
+
+        // Full fetch keeps the legacy shape/default budget.
+        let args = json!({"ids": ["bbbb1111bbbb:0"], "format": "full"});
+        let value = index_fetch(&args, &desktop).unwrap();
+        assert_eq!(value["provider"], json!("soil:index"));
+        assert_eq!(value["max_chars"], json!(32768));
+        assert!(value["items"][0]["text"].as_str().unwrap().contains("robbery"));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn mcp_content_carries_compact_text_once() {
+        let value = with_mcp_content(json!({"desktop": "fpl", "hits": []}));
+        let text = value["mcp_content"][0]["text"].as_str().unwrap();
+        assert_eq!(text, "{\"desktop\":\"fpl\",\"hits\":[]}");
+        assert!(!text.contains('\n'));
     }
 }

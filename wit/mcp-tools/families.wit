@@ -1386,17 +1386,19 @@ interface index {
     q: string,
     desktop: option<string>,
     mode: option<string>,
+    format: option<string>,
     fields: option<list<string>>,
     limit: option<s64>,
     cursor: option<string>,
     snippet-chars: option<s64>,
+    evidence-chars: option<s64>,
     kinds: option<list<string>>,
     since-ms: option<s64>,
     max-tokens: option<s64>,
     model: option<string>,
     query-vector: option<list<f32>>,
   }
-  /// Hybrid FTS5 + semantic (exact cosine over soil:index vectors) search over one authorized Desktop index. Compact cited hits: chunk_id, path, content_id, span offsets, tags, desktop, score components; snippet only when snippet_chars > 0. Desktop ACL is enforced before retrieval; results never merge desktops. Semantic needs query_vector (host embedder is not wired in the gateway yet) and populated vectors; without them mode hybrid degrades to lexical and says so, mode knn returns typed unsupported. Server enforces max_tokens by ranked truncation and dedupes by content_id.
+  /// Search one authorized Desktop soil:index. Default format compact: {desktop,mode,gen,sem,total,trunc,tok,hits,next?} with hits {p:path,h:handle,s:[start,end],o:ordinal,sc:score,e:evidence,es:[evidence offsets]}; handle is <content-prefix-12>:<ordinal> resolvable by index_fetch; evidence is a server-extracted window around query terms (evidence_chars default 240 top hit, half for others, 0 disables) so most queries need no fetch; fields adds extras back (cid,tags,components,cosine,bm25,term_frac,semantic,...). format full is the legacy verbose shape/defaults verbatim. Default mode auto (compact): entity/identifier/caps/quoted/short queries route lexical, paraphrase routes hybrid (FTS5 bm25 + exact cosine over local Model2Vec vectors, RRF-merged); exact-term boost (entity terms weighted) and near-duplicate suppression apply on both routes; mode hybrid/lexical/knn force a route. Compact defaults limit 5, max_tokens 600 (tok counts actual compact payload chars/4); full defaults limit 10, max_tokens 2000. Desktop ACL enforced before retrieval; results never merge desktops; semantic degradation is labelled (sem:false, effective mode reported), knn without vectors/embedder returns typed unsupported.
   /// @mcp.tool index_search
   /// @mcp.family index
   /// @mcp.interface index
@@ -1406,7 +1408,7 @@ interface index {
   /// @mcp.sensitive false
   /// @mcp.idempotent true
   /// @mcp.consent {"resource":"vfs","operation":"search","access":"read"}
-  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"q":{"type":"string","minLength":1,"maxLength":512},"query":{"type":"string","minLength":1,"maxLength":512},"desktop":{"type":"string","maxLength":80},"mode":{"type":"string","enum":["hybrid","lexical","knn"],"default":"hybrid"},"fields":{"type":"array","maxItems":24,"items":{"type":"string","maxLength":40}},"limit":{"type":"integer","minimum":1,"maximum":50,"default":10},"cursor":{"type":"string","maxLength":32},"snippet_chars":{"type":"integer","minimum":0,"maximum":1000,"default":0},"kinds":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":40}},"since_ms":{"type":"integer","minimum":0},"max_tokens":{"type":"integer","minimum":128,"maximum":16000,"default":2000},"model":{"type":"string","maxLength":200},"query_vector":{"type":"array","maxItems":4096,"items":{"type":"number"}}}}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"q":{"type":"string","minLength":1,"maxLength":512},"query":{"type":"string","minLength":1,"maxLength":512},"desktop":{"type":"string","maxLength":80},"mode":{"type":"string","enum":["auto","hybrid","lexical","knn"],"default":"auto"},"fields":{"type":"array","maxItems":24,"items":{"type":"string","maxLength":40}},"limit":{"type":"integer","minimum":1,"maximum":50,"default":5},"cursor":{"type":"string","maxLength":32},"snippet_chars":{"type":"integer","minimum":0,"maximum":1000,"default":0},"kinds":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":40}},"since_ms":{"type":"integer","minimum":0},"max_tokens":{"type":"integer","minimum":128,"maximum":16000,"default":600},"model":{"type":"string","maxLength":200},"query_vector":{"type":"array","maxItems":4096,"items":{"type":"number"}},"format":{"type":"string","enum":["compact","full"],"default":"compact"},"evidence_chars":{"type":"integer","minimum":0,"maximum":2000,"default":240}}}
   search: func(args: index-search-args) -> result<json-string, tool-error>;
   record index-span {
     path: string,
@@ -1417,10 +1419,12 @@ interface index {
     desktop: option<string>,
     ids: option<list<string>>,
     spans: option<list<index-span>>,
+    format: option<string>,
+    around: option<string>,
     fields: option<list<string>>,
     max-chars: option<s64>,
   }
-  /// Lazy expansion of index_search hits by chunk_id (ids) or span {path,start,end}. The only index tool that returns chunk text; hard-capped by max_chars (default 32768, max 65536) with an explicit truncated flag. Desktop ACL enforced before retrieval.
+  /// Lazy expansion of index_search hits by handle/chunk_id/prefix (ids; ambiguous handle is a typed error) or span {path,start,end}. Default format compact: {desktop,items:[{h,p,s:[start,end],t:text,trunc}],missing?,trunc,tok}, max_chars default 600 total across items (explicit larger honored, hard cap 65536); around:"terms" extracts the window around those terms instead of the chunk head. format full is the legacy shape with legacy max_chars default 32768. Desktop ACL enforced before retrieval.
   /// @mcp.tool index_fetch
   /// @mcp.family index
   /// @mcp.interface index
@@ -1430,7 +1434,7 @@ interface index {
   /// @mcp.sensitive false
   /// @mcp.idempotent true
   /// @mcp.consent {"resource":"vfs","operation":"search","access":"read"}
-  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"desktop":{"type":"string","maxLength":80},"ids":{"type":"array","maxItems":50,"items":{"type":"string","maxLength":512}},"spans":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"properties":{"path":{"type":"string","maxLength":1024},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0}},"required":["path"]}},"fields":{"type":"array","maxItems":24,"items":{"type":"string","maxLength":40}},"max_chars":{"type":"integer","minimum":256,"maximum":65536,"default":32768}}}
+  /// @mcp.input {"type":"object","additionalProperties":false,"properties":{"desktop":{"type":"string","maxLength":80},"ids":{"type":"array","maxItems":50,"items":{"type":"string","maxLength":512}},"spans":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"properties":{"path":{"type":"string","maxLength":1024},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0}},"required":["path"]}},"fields":{"type":"array","maxItems":24,"items":{"type":"string","maxLength":40}},"max_chars":{"type":"integer","minimum":64,"maximum":65536,"default":600},"format":{"type":"string","enum":["compact","full"],"default":"compact"},"around":{"type":"string","maxLength":512}}}
   fetch: func(args: index-fetch-args) -> result<json-string, tool-error>;
   record index-chain-args {
     desktop: option<string>,
@@ -1439,7 +1443,7 @@ interface index {
     direction: option<string>,
     depth: option<s64>,
   }
-  /// Compact chain around one hit id (chunk_id, path, or content_id): kind chunk = sibling chunks of the same document in ordinal order, copies = paths sharing the content_id, supersession = current head only (version history lives in the VFS, use vfs_history; the index DB holds one version per path and says so). Desktop ACL enforced before retrieval.
+  /// Compact chain around one hit id (handle, chunk_id, path, or content_id): kind chunk = sibling chunks of the same document in ordinal order, copies = paths sharing the content_id, supersession = current head only (version history lives in the VFS, use vfs_history; the index DB holds one version per path and says so). Desktop ACL enforced before retrieval.
   /// @mcp.tool index_chain
   /// @mcp.family index
   /// @mcp.interface index
