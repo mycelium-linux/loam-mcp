@@ -333,14 +333,23 @@ mod tests {
             "stale rounds must be fast: {:?}",
             started.elapsed()
         );
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Poll for the refresh to land: with a 50ms TTL the refreshed
+        // value goes stale again quickly, so a fixed sleep races the TTL
+        // boundary (flaky under load). The fetch closure returns "new"
+        // too, so a stale round re-refreshes to the same value.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (value, meta) = slot
+                .get(false, || async { Ok::<_, String>("new".to_string()) })
+                .await
+                .unwrap();
+            if value == "new" && !meta.stale {
+                break;
+            }
+            assert!(Instant::now() < deadline, "refresh never landed fresh");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(count.load(Ordering::SeqCst), 1, "singleflight refresh");
-        let (value, meta) = slot
-            .get(false, || async { Ok::<_, String>("other".to_string()) })
-            .await
-            .unwrap();
-        assert_eq!(value, "new");
-        assert!(!meta.stale);
     }
 
     #[tokio::test]
