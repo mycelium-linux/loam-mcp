@@ -13,13 +13,14 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use crate::loam::{LoamClient, LoamError};
+use crate::swr::{Swr, SwrMeta};
 
 const LANES_COLLECTION: &str = "theseus:director-lanes";
 const LANE_PAGE: usize = 1000;
 const DEFAULT_LIST_LIMIT: usize = 25;
 const MAX_LIST_LIMIT: usize = 100;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ToolError {
     pub code: i64,
     pub message: String,
@@ -81,90 +82,126 @@ impl ToolError {
     }
 }
 
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl From<String> for ToolError {
+    fn from(message: String) -> Self {
+        Self::internal(message)
+    }
+}
+
 impl From<LoamError> for ToolError {
     fn from(error: LoamError) -> Self {
         Self::dependency(error)
     }
 }
 
-/// Shared per-process cache. The image is the authority; the cache only bounds
-/// repeated reads within one discovery burst.
-#[derive(Clone, Default)]
+/// Shared per-process cache (SWR singleflight, 2026-12-25 Lane A).
+/// Fresh TTL is the existing LOAM_GATEWAY_DIRECTOR_CACHE_MS; past it the
+/// stale value is served immediately (labelled in response `cache` meta)
+/// while one background eval refreshes. Cold/expired callers share one
+/// eval and its failure; failures negative-cache for the backoff window
+/// instead of serial 30s retries behind a lock. The image stays authority.
+#[derive(Clone)]
 pub struct DirectorCache {
-    lanes: Arc<Mutex<Option<(Instant, Vec<Value>)>>>,
-    views: Arc<Mutex<HashMap<String, (Instant, Option<(Value, Value)>)>>>,
+    lanes: Swr<Vec<Value>, ToolError>,
+    views: Arc<Mutex<HashMap<String, Swr<Option<(Value, Value)>, ToolError>>>>,
     ttl: std::time::Duration,
+    stale_window: std::time::Duration,
+    backoff: std::time::Duration,
+}
+
+fn env_ms(name: &str, default: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(default),
+    )
 }
 
 impl DirectorCache {
     pub fn new(ttl: std::time::Duration) -> Self {
+        let stale_window = env_ms("LOAM_GATEWAY_DIRECTOR_STALE_MS", 300_000);
+        let backoff = env_ms("LOAM_GATEWAY_DIRECTOR_BACKOFF_MS", 15_000);
         Self {
-            lanes: Arc::new(Mutex::new(None)),
+            lanes: Swr::new(ttl, stale_window, backoff),
             views: Arc::new(Mutex::new(HashMap::new())),
             ttl,
+            stale_window,
+            backoff,
         }
     }
 
-    async fn lanes(&self, loam: &LoamClient) -> Result<Vec<Value>, ToolError> {
-        let mut guard = self.lanes.lock().await;
-        if let Some((at, lanes)) = guard.as_ref() {
-            if at.elapsed() < self.ttl {
-                return Ok(lanes.clone());
-            }
-        }
-        let source = format!(
-            "(println (json-encode (page-entries (value (soil:records/scan \"{LANES_COLLECTION}\" nil {LANE_PAGE})))))"
-        );
-        let raw = loam.raw_eval(&source).await?;
-        let entries: Vec<Value> = serde_json::from_str(&raw)
-            .map_err(|error| ToolError::internal(format!("lane scan is not an array: {error}")))?;
-        let mut lanes = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if let Some(body) = entry_body(&entry) {
-                lanes.push(body);
-            }
-        }
-        *guard = Some((Instant::now(), lanes.clone()));
-        Ok(lanes)
+    async fn lanes(&self, loam: &LoamClient) -> Result<(Vec<Value>, SwrMeta), ToolError> {
+        let loam = loam.clone();
+        self.lanes
+            .get(false, move || async move {
+                let source = format!(
+                    "(println (json-encode (page-entries (value (soil:records/scan \"{LANES_COLLECTION}\" nil {LANE_PAGE})))))"
+                );
+                let raw = loam.raw_eval(&source).await?;
+                let entries: Vec<Value> = serde_json::from_str(&raw).map_err(|error| {
+                    ToolError::internal(format!("lane scan is not an array: {error}"))
+                })?;
+                let mut lanes = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    if let Some(body) = entry_body(&entry) {
+                        lanes.push(body);
+                    }
+                }
+                Ok(lanes)
+            })
+            .await
     }
 
     pub async fn invalidate(&self) {
-        *self.lanes.lock().await = None;
-        self.views.lock().await.clear();
+        self.lanes.invalidate().await;
+        let views: Vec<_> = self.views.lock().await.values().cloned().collect();
+        for view in views {
+            view.invalidate().await;
+        }
+    }
+
+    pub async fn lanes_meta(&self) -> SwrMeta {
+        self.lanes.meta_now().await
     }
 
     async fn current_view(
         &self,
         key: &str,
         loam: &LoamClient,
-    ) -> Result<Option<(Value, Value)>, ToolError> {
-        {
-            let views = self.views.lock().await;
-            if let Some((at, value)) = views.get(key) {
-                if at.elapsed() < self.ttl {
-                    return Ok(value.clone());
-                }
-            }
-        }
-        let source = format!(
-            "(let ((r (ds/get-at {}))) (if (nil? r) (println \"null\") (println (json-encode (list (list :view (dm/view-current-at r {})) (list :record r))))))",
-            soil_string(key),
-            soil_string(key)
-        );
-        let value = loam.eval(&source).await?;
-        let resolved = if value.is_null() {
-            None
-        } else {
-            Some((
-                value.get("view").cloned().unwrap_or(Value::Null),
-                value.get("record").cloned().unwrap_or(Value::Null),
-            ))
+    ) -> Result<(Option<(Value, Value)>, SwrMeta), ToolError> {
+        let slot = {
+            let mut views = self.views.lock().await;
+            views
+                .entry(key.to_string())
+                .or_insert_with(|| Swr::new(self.ttl, self.stale_window, self.backoff))
+                .clone()
         };
-        self.views
-            .lock()
-            .await
-            .insert(key.to_string(), (Instant::now(), resolved.clone()));
-        Ok(resolved)
+        let loam = loam.clone();
+        let key = key.to_string();
+        slot.get(false, move || async move {
+            let source = format!(
+                "(let ((r (ds/get-at {}))) (if (nil? r) (println \"null\") (println (json-encode (list (list :view (dm/view-current-at r {})) (list :record r))))))",
+                soil_string(&key),
+                soil_string(&key)
+            );
+            let value = loam.eval(&source).await?;
+            Ok(if value.is_null() {
+                None
+            } else {
+                Some((
+                    value.get("view").cloned().unwrap_or(Value::Null),
+                    value.get("record").cloned().unwrap_or(Value::Null),
+                ))
+            })
+        })
+        .await
     }
 }
 
@@ -665,7 +702,7 @@ pub async fn directors_list(
     let started = Instant::now();
     let limit = list_integer(args, "limit", DEFAULT_LIST_LIMIT, 1, MAX_LIST_LIMIT)?;
     let offset = list_cursor(args)?;
-    let lanes = cache.lanes(loam).await?;
+    let (lanes, lanes_meta) = cache.lanes(loam).await?;
     let summaries: Vec<Value> = lanes
         .iter()
         .filter(|lane| allowed.iter().any(|id| id == &lane_director_id(lane)))
@@ -700,6 +737,7 @@ pub async fn directors_list(
         "inspected": 0,
         "deadline_ms": 0,
         "elapsed_ms": started.elapsed().as_millis() as u64,
+        "cache": {"lanes": lanes_meta.to_json()},
     }))
 }
 
@@ -726,12 +764,13 @@ pub async fn directors_get(
             json!({"director_id": director_id, "principal": principal, "allowed_directors": allowed}),
         ));
     }
-    let lanes = cache.lanes(loam).await?;
+    let (lanes, lanes_meta) = cache.lanes(loam).await?;
     let lane = lanes
         .iter()
         .find(|lane| lane_sprint(lane) == sprint || lane_director_id(lane) == director_id);
     let key = lane.map(lane_records_key).unwrap_or_else(|| sprint.clone());
-    let Some((view, _)) = cache.current_view(&key, loam).await? else {
+    let (current, view_meta) = cache.current_view(&key, loam).await?;
+    let Some((view, _)) = current else {
         return Err(ToolError::not_found(
             "Director not found",
             json!({"director_id": director_id}),
@@ -751,6 +790,7 @@ pub async fn directors_get(
         "provider": "theseus-director",
         "operation": "get",
         "director": merge_lifecycle(view, &overlay),
+        "cache": {"lanes": lanes_meta.to_json(), "view": view_meta.to_json()},
     }))
 }
 
@@ -782,12 +822,13 @@ pub async fn directors_inspect(
             json!({"director_id": director_id, "principal": principal, "allowed_directors": allowed}),
         ));
     }
-    let lanes = cache.lanes(loam).await?;
+    let (lanes, lanes_meta) = cache.lanes(loam).await?;
     let lane = lanes
         .iter()
         .find(|lane| lane_sprint(lane) == sprint || lane_director_id(lane) == director_id);
     let key = lane.map(lane_records_key).unwrap_or_else(|| sprint.clone());
-    let Some((view, record)) = cache.current_view(&key, loam).await? else {
+    let (current, view_meta) = cache.current_view(&key, loam).await?;
+    let Some((view, record)) = current else {
         return Err(ToolError::not_found(
             "Director not found",
             json!({"director_id": director_id}),
@@ -798,6 +839,7 @@ pub async fn directors_inspect(
         "operation": "inspect",
         "director": merge_lifecycle(view, &overlay),
         "record": record,
+        "cache": {"lanes": lanes_meta.to_json(), "view": view_meta.to_json()},
     }))
 }
 
