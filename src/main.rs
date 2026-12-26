@@ -5,6 +5,7 @@ mod loam;
 mod peers;
 mod spores;
 mod store;
+mod swr;
 mod wit;
 
 use std::collections::hash_map::DefaultHasher;
@@ -27,6 +28,7 @@ use tracing::{info, warn};
 use config::{Config, NativeMode};
 use directors::DirectorCache;
 use loam::LoamClient;
+use swr::{Swr, SwrMeta};
 
 #[derive(Clone)]
 struct Upstream {
@@ -84,8 +86,10 @@ struct App {
     wit: Option<Arc<wit::WitCatalog>>,
     wit_families: std::collections::BTreeSet<String>,
     wit_cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
-    external_catalog: Arc<Mutex<ExternalCatalog>>,
-    installed: Arc<Mutex<spores::InstalledCatalog>>,
+    // SWR singleflight slots (Lane A 2026-12-25): tools/list must never
+    // serially re-aggregate providers / re-scan spores on the hot path.
+    external_catalog: Swr<ExternalCatalog, String>,
+    installed: Swr<spores::InstalledCatalog, String>,
     peers: Arc<peers::PeerRegistry>,
 }
 
@@ -157,6 +161,8 @@ async fn main() -> anyhow::Result<()> {
         spores::InstalledCatalog::default()
     };
     let peer_registry = Arc::new(peers::PeerRegistry::new());
+    let external_mcp_cache = cfg.external_mcp_cache;
+    let installed_wit_cache = cfg.installed_wit_cache;
     let app = Arc::new(App {
         loam: LoamClient::new(cfg.socket.clone(), cfg.image.clone(), cfg.eval_timeout),
         director_cache: DirectorCache::new(cfg.director_cache),
@@ -171,8 +177,17 @@ async fn main() -> anyhow::Result<()> {
         wit,
         wit_families,
         wit_cache: Arc::new(Mutex::new(HashMap::new())),
-        external_catalog: Arc::new(Mutex::new(ExternalCatalog::default())),
-        installed: Arc::new(Mutex::new(installed_catalog)),
+        external_catalog: Swr::new(
+            external_mcp_cache,
+            Duration::from_secs(300),
+            Duration::from_secs(15),
+        ),
+        installed: Swr::seeded(
+            installed_catalog,
+            installed_wit_cache,
+            Duration::from_secs(300),
+            Duration::from_secs(15),
+        ),
         peers: peer_registry,
     });
     app.peers.refresh(&app.http, &app.cfg).await;
@@ -1704,15 +1719,14 @@ fn extra_tool_entries() -> Vec<(&'static str, &'static str, Value)> {
     .collect()
 }
 
-async fn refresh_installed_catalog(app: &Shared) {
+async fn installed_catalog(app: &Shared) -> (spores::InstalledCatalog, SwrMeta) {
     if !app.cfg.installed_wit_enabled {
-        return;
-    }
-    {
-        let guard = app.installed.lock().await;
-        if !guard.is_stale(app.cfg.installed_wit_cache) {
-            return;
-        }
+        // Seeded empty catalog; never scan.
+        return app
+            .installed
+            .peek()
+            .await
+            .unwrap_or_else(|| (spores::InstalledCatalog::default(), empty_meta()));
     }
     let roots: Vec<std::path::PathBuf> = app
         .cfg
@@ -1720,25 +1734,45 @@ async fn refresh_installed_catalog(app: &Shared) {
         .iter()
         .map(std::path::PathBuf::from)
         .collect();
-    let catalog = tokio::task::spawn_blocking(move || spores::scan(&roots))
+    match app
+        .installed
+        .get(false, move || async move {
+            Ok::<_, String>(
+                tokio::task::spawn_blocking(move || spores::scan(&roots))
+                    .await
+                    .unwrap_or_default(),
+            )
+        })
         .await
-        .unwrap_or_default();
-    let mut guard = app.installed.lock().await;
-    if guard.is_stale(app.cfg.installed_wit_cache) {
-        *guard = catalog;
+    {
+        Ok(pair) => pair,
+        Err(_) => app
+            .installed
+            .peek()
+            .await
+            .unwrap_or_else(|| (spores::InstalledCatalog::default(), empty_meta())),
     }
 }
 
-async fn installed_tools(app: &Shared) -> Vec<spores::InstalledTool> {
-    refresh_installed_catalog(app).await;
-    let guard = app.installed.lock().await;
-    guard.tools().cloned().collect()
+fn empty_meta() -> SwrMeta {
+    SwrMeta {
+        age_ms: None,
+        stale: true,
+        refreshing: false,
+        last_error: None,
+        ttl_ms: 0,
+        stale_window_ms: 0,
+    }
+}
+
+async fn installed_tools(app: &Shared) -> (Vec<spores::InstalledTool>, SwrMeta) {
+    let (catalog, meta) = installed_catalog(app).await;
+    (catalog.tools().cloned().collect(), meta)
 }
 
 async fn installed_tool(app: &Shared, name: &str) -> Option<spores::InstalledTool> {
-    refresh_installed_catalog(app).await;
-    let guard = app.installed.lock().await;
-    guard.tool(name).cloned()
+    let (catalog, _) = installed_catalog(app).await;
+    catalog.tool(name).cloned()
 }
 
 fn tool_error_response(request_id: &Value, message: &str) -> Response {
@@ -1935,7 +1969,8 @@ async fn local_tools_list(app: &Shared, headers: &HeaderMap, request_id: &Value)
     }
     let mut tools = Vec::new();
     let mut seen = HashSet::new();
-    for tool in installed_tools(app).await {
+    let (installed, installed_meta) = installed_tools(app).await;
+    for tool in installed {
         if local_tool_visible(headers, &tool.name) {
             tools.push(json!({
                 "name": tool.name,
@@ -1968,9 +2003,11 @@ async fn local_tools_list(app: &Shared, headers: &HeaderMap, request_id: &Value)
     let principal = header_str(headers, "x-mycelium-principal")
         .trim()
         .to_string();
+    let mut external_meta: Option<SwrMeta> = None;
     if !principal.is_empty() && header_scopes_allow(headers, "mcp:write") {
         match fetch_external_catalog(app, false).await {
-            Ok(catalog) => {
+            Ok((catalog, meta)) => {
+                external_meta = Some(meta);
                 for tool in &catalog.tools {
                     let Some(name) = tool.get("name").and_then(Value::as_str) else {
                         continue;
@@ -2003,14 +2040,17 @@ async fn local_tools_list(app: &Shared, headers: &HeaderMap, request_id: &Value)
     }
     json_response(
         StatusCode::OK,
-        json!({"jsonrpc":"2.0","id":request_id,"result":{"tools": tools}}),
+        json!({"jsonrpc":"2.0","id":request_id,"result":{"tools": tools, "cache": {
+            "installed": installed_meta.to_json(),
+            "external": external_meta.map(|meta| meta.to_json()),
+        }}}),
     )
 }
 
 async fn local_external_tool_available(app: &Shared, name: &str) -> bool {
     fetch_external_catalog(app, false)
         .await
-        .map(|catalog| catalog.routes.contains_key(name))
+        .map(|(catalog, _)| catalog.routes.contains_key(name))
         .unwrap_or(false)
 }
 
@@ -3605,6 +3645,7 @@ async fn post_external_mcp(
     url: &str,
     bearer_token: Option<&str>,
     payload: &Value,
+    timeout: Option<Duration>,
 ) -> Result<Value, String> {
     let mut request = http
         .post(url)
@@ -3614,6 +3655,9 @@ async fn post_external_mcp(
         .json(payload);
     if let Some(token) = bearer_token {
         request = request.header("authorization", format!("Bearer {token}"));
+    }
+    if let Some(timeout) = timeout {
+        request = request.timeout(timeout);
     }
     let response = request
         .send()
@@ -3654,55 +3698,83 @@ async fn post_external_mcp(
     last.ok_or_else(|| format!("MCP response was not JSON/SSE ({content_type})"))
 }
 
-async fn fetch_external_catalog(app: &Shared, force: bool) -> Result<ExternalCatalog, String> {
+/// Per-provider catalog deadline. Catalog aggregation must never inherit
+/// the 100s upstream tool-call timeout serially per provider (that was
+/// the 60-160s tools/list health failure, 2026-12-25 Lane C).
+fn external_catalog_timeout() -> Duration {
+    let ms = std::env::var("LOAM_GATEWAY_EXTERNAL_CATALOG_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(5_000)
+        .clamp(500, 30_000);
+    Duration::from_millis(ms)
+}
+
+async fn fetch_external_catalog(
+    app: &Shared,
+    force: bool,
+) -> Result<(ExternalCatalog, SwrMeta), String> {
     if app.cfg.external_mcp_providers.is_empty() {
-        return Ok(ExternalCatalog::default());
+        return Ok((ExternalCatalog::default(), empty_meta()));
     }
-    if !force {
-        let cache = app.external_catalog.lock().await;
-        if let Some(at) = cache.fetched_at {
-            if at.elapsed() < app.cfg.external_mcp_cache {
-                return Ok(cache.clone());
-            }
-        }
-    }
+    let app = app.clone();
+    let slot = app.external_catalog.clone();
+    slot.get(force, move || async move {
+        fetch_external_providers(&app).await
+    })
+    .await
+}
+
+async fn fetch_external_providers(app: &Shared) -> Result<ExternalCatalog, String> {
     let request = json!({
         "jsonrpc": "2.0",
         "id": "external-catalog",
         "method": "tools/list",
         "params": {}
     });
+    let timeout = external_catalog_timeout();
+    // Providers in parallel, each with its own short deadline: worst case
+    // is one timeout, not providers x upstream_timeout.
+    let mut handles = Vec::new();
+    for provider in &app.cfg.external_mcp_providers {
+        let http = app.http.clone();
+        let provider = provider.clone();
+        let request = request.clone();
+        handles.push(tokio::spawn(async move {
+            let token = external_bearer_token(
+                provider.bearer_token_env.as_deref(),
+                provider.bearer_token_file.as_deref(),
+            )
+            .map_err(|error| format!("{}: {error}", provider.id))?;
+            let value = post_external_mcp(
+                &http,
+                &provider.url,
+                token.as_deref(),
+                &request,
+                Some(timeout),
+            )
+            .await
+            .map_err(|error| format!("{}: {error}", provider.id))?;
+            let tools = value
+                .get("result")
+                .and_then(|result| result.get("tools"))
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| format!("{}: tools/list returned no tools array", provider.id))?;
+            Ok::<_, String>((provider, tools))
+        }));
+    }
     let mut out = ExternalCatalog {
         fetched_at: Some(Instant::now()),
         tools: Vec::new(),
         routes: HashMap::new(),
     };
     let mut errors = Vec::new();
-    for provider in &app.cfg.external_mcp_providers {
-        let token = match external_bearer_token(
-            provider.bearer_token_env.as_deref(),
-            provider.bearer_token_file.as_deref(),
-        ) {
-            Ok(token) => token,
-            Err(error) => {
-                errors.push(format!("{}: {error}", provider.id));
-                continue;
-            }
-        };
-        match post_external_mcp(&app.http, &provider.url, token.as_deref(), &request).await {
-            Ok(value) => {
-                let Some(tools) = value
-                    .get("result")
-                    .and_then(|result| result.get("tools"))
-                    .and_then(Value::as_array)
-                else {
-                    errors.push(format!(
-                        "{}: tools/list returned no tools array",
-                        provider.id
-                    ));
-                    continue;
-                };
-                for tool in tools {
+    let mut failed_providers: Vec<String> = Vec::new();
+    for handle in handles {
+        match handle.await {
+            Ok(Ok((provider, tools))) => {
+                for tool in &tools {
                     let Some(upstream_name) = tool.get("name").and_then(Value::as_str) else {
                         continue;
                     };
@@ -3728,14 +3800,42 @@ async fn fetch_external_catalog(app: &Shared, force: bool) -> Result<ExternalCat
                     out.tools.push(exposed_tool);
                 }
             }
-            Err(error) => errors.push(format!("{}: {error}", provider.id)),
+            Ok(Err(error)) => {
+                // Provider id is the prefix before ": " in our error format.
+                if let Some((id, _)) = error.split_once(": ") {
+                    failed_providers.push(id.to_string());
+                }
+                errors.push(error);
+            }
+            Err(join_error) => errors.push(format!("catalog fetch panicked: {join_error}")),
         }
     }
     if out.tools.is_empty() && !errors.is_empty() {
+        // Total failure: SWR keeps serving the stale catalog (or the
+        // negative-cached error when cold) instead of an empty list.
         return Err(errors.join("; "));
     }
-    let mut cache = app.external_catalog.lock().await;
-    *cache = out.clone();
+    if !errors.is_empty() {
+        warn!(errors = %errors.join("; "), "external catalog partial; retaining failed providers' previous tools");
+        // Retain previous tools/routes for providers that just failed, so
+        // one slow provider does not flap its tools out of the catalog.
+        if let Some((previous, _)) = app.external_catalog.peek().await {
+            for (name, route) in previous.routes {
+                if failed_providers.iter().any(|id| id == &route.provider_id)
+                    && !out.routes.contains_key(&name)
+                {
+                    if let Some(tool) = previous
+                        .tools
+                        .iter()
+                        .find(|tool| tool.get("name").and_then(Value::as_str) == Some(&name))
+                    {
+                        out.tools.push(tool.clone());
+                    }
+                    out.routes.insert(name, route);
+                }
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -3751,18 +3851,16 @@ async fn external_tool_call(
     }
     let mut route = app
         .external_catalog
-        .lock()
+        .peek()
         .await
-        .routes
-        .get(name)
-        .cloned();
+        .and_then(|(catalog, _)| catalog.routes.get(name).cloned());
     if route.is_none() {
-        if let Ok(catalog) = fetch_external_catalog(app, false).await {
+        if let Ok((catalog, _)) = fetch_external_catalog(app, false).await {
             route = catalog.routes.get(name).cloned();
         }
     }
     if route.is_none() {
-        if let Ok(catalog) = fetch_external_catalog(app, true).await {
+        if let Ok((catalog, _)) = fetch_external_catalog(app, true).await {
             route = catalog.routes.get(name).cloned();
         }
     }
@@ -3822,7 +3920,7 @@ async fn external_tool_call(
     {
         params.insert("name".into(), Value::String(route.upstream_name.clone()));
     }
-    match post_external_mcp(&app.http, &route.url, token.as_deref(), &upstream_request).await {
+    match post_external_mcp(&app.http, &route.url, token.as_deref(), &upstream_request, None).await {
         Ok(value) => {
             let mut response = json_response(StatusCode::OK, value);
             response.headers_mut().insert(
@@ -4356,10 +4454,15 @@ async fn health(State(app): State<Shared>) -> Response {
         })
         .collect::<Vec<_>>();
     let peers = app.peers.status().await;
-    let installed = app.installed.lock().await;
+    let (installed, installed_meta) = app
+        .installed
+        .peek()
+        .await
+        .unwrap_or_else(|| (spores::InstalledCatalog::default(), empty_meta()));
     let spores = installed.packages.clone();
     let installed_tools = installed.tools.len();
-    drop(installed);
+    let external_meta = app.external_catalog.meta_now().await;
+    let directors_meta = app.director_cache.lanes_meta().await;
     json_response(
         StatusCode::OK,
         json!({
@@ -4381,6 +4484,11 @@ async fn health(State(app): State<Shared>) -> Response {
             "loam_image_enabled": app.cfg.loam_image_enabled,
             "spores": spores,
             "installed_tools": installed_tools,
+            "cache": {
+                "directors_lanes": directors_meta.to_json(),
+                "external_catalog": external_meta.to_json(),
+                "installed_catalog": installed_meta.to_json(),
+            },
             "peers": peers,
             "socket": app.cfg.socket,
             "capacity": {
@@ -4429,6 +4537,17 @@ async fn metrics(State(app): State<Shared>) -> Response {
 #[cfg(test)]
 mod upstream_routing_tests {
     use super::*;
+
+    #[test]
+    fn external_catalog_timeout_is_short_and_clamped() {
+        std::env::remove_var("LOAM_GATEWAY_EXTERNAL_CATALOG_TIMEOUT_MS");
+        assert_eq!(external_catalog_timeout(), Duration::from_millis(5_000));
+        std::env::set_var("LOAM_GATEWAY_EXTERNAL_CATALOG_TIMEOUT_MS", "999999");
+        assert_eq!(external_catalog_timeout(), Duration::from_millis(30_000));
+        std::env::set_var("LOAM_GATEWAY_EXTERNAL_CATALOG_TIMEOUT_MS", "1");
+        assert_eq!(external_catalog_timeout(), Duration::from_millis(500));
+        std::env::remove_var("LOAM_GATEWAY_EXTERNAL_CATALOG_TIMEOUT_MS");
+    }
 
     #[test]
     fn director_write_tools_proxy_to_backend() {
