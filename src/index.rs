@@ -15,6 +15,19 @@
 //! resolved, and one call only ever opens one Desktop's DB, so results can
 //! never merge across desktops.
 //!
+//! Media filters + snapshot handling (2026-12-25 Lane B): `index_search`
+//! accepts media_types/exclude_media_types/exclude_paths, date_from_ms/
+//! date_to_ms (media_meta.capture_ms, falling back to entries.updated_at_ms),
+//! geo {lat,lon,radius_km} and/or bbox, tags[] with tags_mode all|any, and
+//! facets:"tags". Sidecar tables media_meta/media_tags (Lane A) and
+//! media_chunks (Lane C) are optional: absent tables degrade to entry
+//! media_type/tags/updated_at_ms, never an error. Compact hits gain
+//! mt/dt/geo/tg only when the matching filter is active or the field is
+//! requested, so the default probe payload is unchanged in shape.
+//! Generated snapshot/board-state JSON on fpl is excluded by default
+//! (include_snapshots:true opts back in) and candidate pools cap each
+//! document at 3 chunks so mega-docs cannot crowd out canonical docs.
+//!
 //! Token-compact contract (2026-12-25 optimization): `index_search` and
 //! `index_fetch` default to `format:"compact"` — short keys, a short
 //! resolvable handle (`<content-prefix-12>:<ordinal>`) instead of repeated
@@ -582,6 +595,14 @@ struct Hit {
     text: Option<String>,
     /// Weighted fraction of distinct query terms present in text/path.
     term_frac: f64,
+    /// Lane-A sidecar media metadata (media_meta/media_tags), when present.
+    capture_ms: Option<i64>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    media_tags: Vec<String>,
+    /// Coarse Lane-A category (image/video/text/json/code/...) when
+    /// media_meta.media_type is not a MIME type.
+    media_kind: Option<String>,
 }
 
 fn title_of(path: &str) -> String {
@@ -649,6 +670,609 @@ fn fts_query(q: &str) -> String {
         .join(" OR ")
 }
 
+
+// ---------------------------------------------------------------------------
+// Media filters, snapshot exclusion, per-document pool cap (Lane B).
+
+/// Max chunks per content_id admitted to a candidate pool (before dedupe).
+const PER_DOC_POOL_CAP: usize = 3;
+
+#[derive(Debug, Default, Clone)]
+struct Filters {
+    media_types: Vec<String>,
+    exclude_media_types: Vec<String>,
+    exclude_paths: Vec<String>,
+    date_from_ms: Option<i64>,
+    date_to_ms: Option<i64>,
+    geo: Option<(f64, f64, f64)>, // lat, lon, radius_km
+    bbox: Option<(f64, f64, f64, f64)>, // min_lat, max_lat, min_lon, max_lon
+    tags: Vec<String>,
+    tags_all: bool,
+    facets_tags: bool,
+    exclude_snapshots: bool,
+}
+
+impl Filters {
+    fn any(&self) -> bool {
+        !self.media_types.is_empty()
+            || !self.exclude_media_types.is_empty()
+            || !self.exclude_paths.is_empty()
+            || self.date_from_ms.is_some()
+            || self.date_to_ms.is_some()
+            || self.geo.is_some()
+            || self.bbox.is_some()
+            || !self.tags.is_empty()
+            || self.exclude_snapshots
+    }
+    /// Whether Lane-A sidecar tables could change the answer/display.
+    fn needs_media(&self) -> bool {
+        !self.media_types.is_empty()
+            || !self.exclude_media_types.is_empty()
+            || self.date_from_ms.is_some()
+            || self.date_to_ms.is_some()
+            || self.geo.is_some()
+            || self.bbox.is_some()
+            || !self.tags.is_empty()
+            || self.facets_tags
+    }
+    fn matches(&self, hit: &Hit) -> bool {
+        if self.exclude_snapshots && is_snapshot_path(&hit.path) {
+            return false;
+        }
+        if !self.media_types.is_empty()
+            && !self.media_types.iter().any(|m| media_type_matches(m, hit))
+        {
+            return false;
+        }
+        if self.exclude_media_types.iter().any(|m| media_type_matches(m, hit)) {
+            return false;
+        }
+        if self.exclude_paths.iter().any(|pat| {
+            hit.path == *pat || hit.path.starts_with(pat.as_str()) || hit.path.contains(pat.as_str())
+        }) {
+            return false;
+        }
+        if self.date_from_ms.is_some() || self.date_to_ms.is_some() {
+            let dt = hit.capture_ms.unwrap_or(hit.updated_at_ms);
+            if self.date_from_ms.map(|from| dt < from).unwrap_or(false)
+                || self.date_to_ms.map(|to| dt > to).unwrap_or(false)
+            {
+                return false;
+            }
+        }
+        if let Some((lat, lon, radius_km)) = self.geo {
+            match (hit.lat, hit.lon) {
+                (Some(hla), Some(hlo)) if haversine_km(lat, lon, hla, hlo) <= radius_km => {}
+                _ => return false,
+            }
+        }
+        if let Some((min_lat, max_lat, min_lon, max_lon)) = self.bbox {
+            match (hit.lat, hit.lon) {
+                (Some(hla), Some(hlo))
+                    if hla >= min_lat && hla <= max_lat && hlo >= min_lon && hlo <= max_lon => {}
+                _ => return false,
+            }
+        }
+        if !self.tags.is_empty() {
+            let have: HashSet<String> =
+                hit_tags(hit).iter().map(|t| t.to_lowercase()).collect();
+            let want: Vec<String> = self.tags.iter().map(|t| t.to_lowercase()).collect();
+            let ok = if self.tags_all {
+                want.iter().all(|t| have.contains(t))
+            } else {
+                want.iter().any(|t| have.contains(t))
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Which compact media fields to surface: only for an active matching
+/// filter or an explicitly requested short field (mt/dt/geo/tg).
+#[derive(Debug, Default, Clone, Copy)]
+struct ShowMedia {
+    mt: bool,
+    dt: bool,
+    geo: bool,
+    tg: bool,
+}
+impl ShowMedia {
+    fn any(&self) -> bool {
+        self.mt || self.dt || self.geo || self.tg
+    }
+}
+
+/// A pattern matches the entry MIME type ("text/markdown", "image",
+/// "image/*"), the coarse Lane-A category ("image", "json", "code"), or
+/// the MIME subtype ("json", "markdown").
+fn media_type_matches(pattern: &str, hit: &Hit) -> bool {
+    let pat = pattern.trim().to_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    if let Some(kind) = &hit.media_kind {
+        if pat == kind.to_lowercase() {
+            return true;
+        }
+    }
+    let mt = hit.media_type.trim().to_lowercase();
+    if mt.is_empty() {
+        return false;
+    }
+    if pat == mt {
+        return true;
+    }
+    if let Some((_, subtype)) = mt.split_once('/') {
+        if pat == subtype {
+            return true;
+        }
+    }
+    let prefix = pat.strip_suffix("/*").unwrap_or(&pat);
+    let prefix = prefix.strip_suffix('/').unwrap_or(prefix);
+    !prefix.contains('/') && mt.starts_with(&format!("{prefix}/"))
+}
+
+fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let r = 6371.0088;
+    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
+    let dp = (lat2 - lat1).to_radians();
+    let dl = (lon2 - lon1).to_radians();
+    let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * r * a.sqrt().min(1.0).asin()
+}
+
+/// Generated snapshot/board-state JSON (the fpl mega-doc family measured in
+/// CORPUS-DIAGNOSIS: marbles-fpl-snapshot.json, marbles-source-*.json,
+/// marbles-fpl-epics.json). Markdown notes about snapshots stay searchable.
+fn is_snapshot_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    if !lower.ends_with(".json") {
+        return false;
+    }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    base.contains("snapshot")
+        || base.contains("board-state")
+        || base.contains("board_state")
+        || (base.starts_with("marbles-")
+            && (base.contains("-source") || base.contains("-epics") || base.contains("-board")))
+}
+
+fn hit_tags(hit: &Hit) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in hit.tags.iter().chain(hit.media_tags.iter()) {
+        if !out.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            out.push(tag.clone());
+        }
+    }
+    out
+}
+
+/// Cap chunks per document in an already-ranked candidate list, then
+/// truncate to the pool size. This is what lets canonical docs into the
+/// pool instead of 100+ chunks of one mega-doc.
+fn cap_per_doc(hits: Vec<Hit>, cap: usize, pool: usize) -> Vec<Hit> {
+    let mut per_doc: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::new();
+    for hit in hits {
+        if out.len() >= pool {
+            break;
+        }
+        if !hit.content_id.is_empty() {
+            let n = per_doc.entry(hit.content_id.clone()).or_insert(0);
+            if *n >= cap {
+                continue;
+            }
+            *n += 1;
+        }
+        out.push(hit);
+    }
+    out
+}
+
+fn parse_filters(args: &Value, desktop_id: &str) -> R<Filters> {
+    let invalid = |msg: &str, data: Value| IndexError::invalid(msg.to_string(), data);
+    let date_from_ms = args.get("date_from_ms").and_then(Value::as_i64);
+    let date_to_ms = args.get("date_to_ms").and_then(Value::as_i64);
+    if date_from_ms.map(|v| v < 0).unwrap_or(false)
+        || date_to_ms.map(|v| v < 0).unwrap_or(false)
+        || matches!((date_from_ms, date_to_ms), (Some(a), Some(b)) if a > b)
+    {
+        return Err(invalid("date_from_ms/date_to_ms must be >= 0 and from <= to", json!({})));
+    }
+    let geo = match args.get("geo") {
+        None | Some(Value::Null) => None,
+        Some(g) => {
+            let lat = g.get("lat").and_then(Value::as_f64);
+            let lon = g.get("lon").and_then(Value::as_f64);
+            let radius = g.get("radius_km").and_then(Value::as_f64);
+            match (lat, lon, radius) {
+                (Some(lat), Some(lon), Some(radius))
+                    if (-90.0..=90.0).contains(&lat)
+                        && (-180.0..=180.0).contains(&lon)
+                        && radius > 0.0
+                        && radius <= 20000.0 =>
+                {
+                    Some((lat, lon, radius))
+                }
+                _ => {
+                    return Err(invalid(
+                        "geo must be {lat:-90..90, lon:-180..180, radius_km:0..20000}",
+                        json!({"geo": g}),
+                    ))
+                }
+            }
+        }
+    };
+    let bbox = match args.get("bbox") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) if items.len() == 4 => {
+            // GeoJSON order: [min_lon, min_lat, max_lon, max_lat]
+            let v: Vec<Option<f64>> = items.iter().map(Value::as_f64).collect();
+            match (v[0], v[1], v[2], v[3]) {
+                (Some(min_lon), Some(min_lat), Some(max_lon), Some(max_lat)) => {
+                    Some((min_lat, max_lat, min_lon, max_lon))
+                }
+                _ => return Err(invalid("bbox array must be [min_lon,min_lat,max_lon,max_lat] numbers", json!({}))),
+            }
+        }
+        Some(b) => {
+            let get = |keys: &[&str]| keys.iter().find_map(|k| b.get(k).and_then(Value::as_f64));
+            match (
+                get(&["min_lat", "south"]),
+                get(&["max_lat", "north"]),
+                get(&["min_lon", "west"]),
+                get(&["max_lon", "east"]),
+            ) {
+                (Some(a), Some(c), Some(d), Some(e)) => Some((a, c, d, e)),
+                _ => {
+                    return Err(invalid(
+                        "bbox must be {min_lat,max_lat,min_lon,max_lon} or [min_lon,min_lat,max_lon,max_lat]",
+                        json!({"bbox": b}),
+                    ))
+                }
+            }
+        }
+    };
+    if let Some((min_lat, max_lat, min_lon, max_lon)) = bbox {
+        if !(-90.0..=90.0).contains(&min_lat)
+            || !(-90.0..=90.0).contains(&max_lat)
+            || !(-180.0..=180.0).contains(&min_lon)
+            || !(-180.0..=180.0).contains(&max_lon)
+            || min_lat > max_lat
+            || min_lon > max_lon
+        {
+            return Err(invalid("bbox ranges invalid (antimeridian wrap unsupported)", json!({})));
+        }
+    }
+    let tags_mode = arg_str(args, "tags_mode")
+        .or_else(|| arg_str(args, "tag_mode"))
+        .unwrap_or("all");
+    if !matches!(tags_mode, "all" | "any") {
+        return Err(invalid("tags_mode must be all or any", json!({"tags_mode": tags_mode})));
+    }
+    let facets_tags = match args.get("facets") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(f)) if f == "tags" => true,
+        Some(Value::Array(items))
+            if items.iter().all(|i| i.as_str() == Some("tags")) && !items.is_empty() =>
+        {
+            true
+        }
+        Some(other) => {
+            return Err(invalid("facets must be \"tags\" or [\"tags\"]", json!({"facets": other})))
+        }
+    };
+    let include_snapshots = args
+        .get("include_snapshots")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(Filters {
+        media_types: arg_str_list(args, "media_types", 16),
+        exclude_media_types: arg_str_list(args, "exclude_media_types", 16),
+        exclude_paths: arg_str_list(args, "exclude_paths", 32),
+        date_from_ms,
+        date_to_ms,
+        geo,
+        bbox,
+        tags: arg_str_list(args, "tags", 32),
+        tags_all: tags_mode == "all",
+        facets_tags,
+        // Default-exclude only on fpl, where the generated board-state
+        // mega-docs live; other desktops' JSON is legitimate content.
+        exclude_snapshots: desktop_id == "fpl" && !include_snapshots,
+    })
+}
+
+/// Lane-A sidecars, loaded only when a filter/facet/field needs them.
+/// Absent tables/columns (pre-Lane-A DBs, Lane C media_chunks not yet
+/// present) yield empty maps; search falls back to entry metadata.
+#[derive(Default)]
+struct MediaIndex {
+    by_content: HashMap<String, MediaMeta>,
+    by_path: HashMap<String, MediaMeta>,
+    tags_by_content: HashMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Default)]
+struct MediaMeta {
+    media_type: Option<String>,
+    capture_ms: Option<i64>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    tags: Vec<String>,
+}
+
+fn load_media(conn: &Connection) -> MediaIndex {
+    let mut index = MediaIndex::default();
+    let cols = table_columns(conn, "media_meta");
+    if cols.contains("content_id") {
+        let expr = |name: &str| {
+            if cols.contains(name) {
+                format!("{name}")
+            } else {
+                "NULL".to_string()
+            }
+        };
+        let sql = format!(
+            "SELECT content_id, {}, {}, {}, {}, {}, {} FROM media_meta",
+            expr("path"),
+            expr("media_type"),
+            expr("capture_ms"),
+            expr("lat"),
+            expr("lon"),
+            expr("tags_json"),
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    MediaMeta {
+                        media_type: row.get::<_, Option<String>>(2)?.filter(|v| !v.is_empty()),
+                        capture_ms: row.get::<_, Option<i64>>(3)?,
+                        lat: row.get::<_, Option<f64>>(4)?,
+                        lon: row.get::<_, Option<f64>>(5)?,
+                        tags: parse_tags(row.get::<_, Option<String>>(6)?),
+                    },
+                ))
+            }) {
+                for (content_id, path, meta) in rows.flatten() {
+                    if let Some(cid) = content_id.filter(|v| !v.is_empty()) {
+                        index.by_content.insert(cid, meta.clone());
+                    }
+                    if let Some(path) = path.filter(|v| !v.is_empty()) {
+                        index.by_path.insert(path, meta);
+                    }
+                }
+            }
+        }
+    }
+    let tag_cols = table_columns(conn, "media_tags");
+    if tag_cols.contains("content_id") && tag_cols.contains("tag") {
+        if let Ok(mut stmt) = conn.prepare("SELECT content_id, tag FROM media_tags") {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for (cid, tag) in rows.flatten() {
+                    if !tag.trim().is_empty() {
+                        index.tags_by_content.entry(cid).or_default().push(tag);
+                    }
+                }
+            }
+        }
+    }
+    index
+}
+
+impl MediaIndex {
+    fn apply(&self, hit: &mut Hit) {
+        let meta = self
+            .by_content
+            .get(&hit.content_id)
+            .or_else(|| self.by_path.get(&hit.path));
+        if let Some(meta) = meta {
+            if let Some(mt) = &meta.media_type {
+                if mt.contains('/') {
+                    hit.media_type = mt.clone();
+                } else {
+                    // Lane A stores a coarse category here; keep the entry
+                    // MIME type and carry the category alongside.
+                    hit.media_kind = Some(mt.clone());
+                }
+            }
+            hit.capture_ms = meta.capture_ms;
+            hit.lat = meta.lat;
+            hit.lon = meta.lon;
+            hit.media_tags = meta.tags.clone();
+        }
+        if let Some(tags) = self.tags_by_content.get(&hit.content_id) {
+            for tag in tags {
+                if !hit.media_tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                    hit.media_tags.push(tag.clone());
+                }
+            }
+        }
+    }
+}
+
+fn tag_facets(hits: &[Hit], cap: usize) -> Value {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for hit in hits {
+        for tag in hit_tags(hit) {
+            *counts.entry(tag).or_insert(0) += 1;
+        }
+    }
+    let mut pairs: Vec<(String, usize)> = counts.into_iter().collect();
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    pairs.truncate(cap);
+    json!({"tags": pairs.iter().map(|(t, c)| json!([t, c])).collect::<Vec<_>>()})
+}
+
+
+/// Lane-C media_chunks (caption/OCR text for media with no text chunks):
+/// lexical hits over the sidecar, tolerant of its absence and of column
+/// spelling (kind|chunk_kind, text|caption|ocr). media_vectors are a
+/// different embedding space (embeddinggemma) than the gateway embedder
+/// and are deliberately never mixed into semantic ranking here.
+fn media_chunk_hits(
+    conn: &Connection,
+    terms: &[QTerm],
+    kinds: &[String],
+    since_ms: Option<i64>,
+    filters: &Filters,
+    media: Option<&MediaIndex>,
+    pool: usize,
+) -> Vec<Hit> {
+    let cols = table_columns(conn, "media_chunks");
+    if !cols.contains("content_id") {
+        return Vec::new();
+    }
+    let text_col = ["text", "caption", "ocr", "body", "content"]
+        .iter()
+        .find(|c| cols.contains(**c));
+    let Some(text_col) = text_col else { return Vec::new() };
+    let kind_expr = if cols.contains("kind") {
+        "mc.kind"
+    } else if cols.contains("chunk_kind") {
+        "mc.chunk_kind"
+    } else {
+        "'caption'"
+    };
+    let needles: Vec<String> = terms
+        .iter()
+        .map(|t| t.term.clone())
+        .filter(|t| t.chars().count() >= 3)
+        .take(8)
+        .collect();
+    if needles.is_empty() {
+        return Vec::new();
+    }
+    let meta_cols = table_columns(conn, "media_meta");
+    let has_meta = meta_cols.contains("content_id");
+    let meta_expr = |name: &str| {
+        if has_meta && meta_cols.contains(name) {
+            format!("mm.{name}")
+        } else {
+            "NULL".to_string()
+        }
+    };
+    let where_terms = needles
+        .iter()
+        .map(|_| format!("instr(lower(mc.{text_col}), ?) > 0"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let sql = format!(
+        "SELECT mc.content_id, {kind_expr}, mc.{text_col}, \
+         {mpath}, {mtype}, {capture}, {lat}, {lon}, {tags_json}, \
+         e.path, e.kind, e.media_type, e.updated_at_ms \
+         FROM media_chunks mc \
+         {meta_join} \
+         LEFT JOIN entries e ON e.content_id = mc.content_id \
+         WHERE mc.{text_col} IS NOT NULL AND length(mc.{text_col}) > 0 AND ({where_terms})",
+        mpath = meta_expr("path"),
+        mtype = meta_expr("media_type"),
+        capture = meta_expr("capture_ms"),
+        lat = meta_expr("lat"),
+        lon = meta_expr("lon"),
+        tags_json = meta_expr("tags_json"),
+        meta_join = if has_meta {
+            "LEFT JOIN media_meta mm ON mm.content_id = mc.content_id"
+        } else {
+            ""
+        },
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else { return Vec::new() };
+    let params: Vec<&dyn rusqlite::ToSql> =
+        needles.iter().map(|n| n as &dyn rusqlite::ToSql).collect();
+    let Ok(rows) = stmt.query_map(params.as_slice(), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?.unwrap_or_else(|| "caption".into()),
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<i64>>(5)?,
+            row.get::<_, Option<f64>>(6)?,
+            row.get::<_, Option<f64>>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, Option<String>>(9)?,
+            row.get::<_, Option<String>>(10)?,
+            row.get::<_, Option<String>>(11)?,
+            row.get::<_, Option<i64>>(12)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    for row in rows.flatten() {
+        let (cid, kind, text, mpath, mtype, capture, lat, lon, tags_json, epath, ekind, emt, updated) = row;
+        let Some(path) = mpath.or(epath).filter(|p| !p.is_empty()) else { continue };
+        let (frac, _) = term_frac(terms, &text, &path);
+        if frac <= 0.0 {
+            continue;
+        }
+        let mut hit = Hit {
+            chunk_id: format!("media:{cid}:{kind}"),
+            title: title_of(&path),
+            path,
+            content_id: cid,
+            ordinal: if kind == "ocr" { 1 } else { 0 },
+            start: 0,
+            end: text.len() as i64,
+            offsets_estimated: false,
+            tags: Vec::new(),
+            kind: ekind.unwrap_or_else(|| "file".into()),
+            media_type: emt.unwrap_or_default(),
+            updated_at_ms: updated.unwrap_or(0),
+            snippet: None,
+            bm25: None,
+            lexical_rank: Some(((1.0 - frac) * 32.0) as usize),
+            cosine: None,
+            semantic_rank: None,
+            score: 0.0,
+            text: Some(text),
+            term_frac: frac,
+            capture_ms: capture,
+            lat,
+            lon,
+            media_tags: parse_tags(tags_json),
+            media_kind: None,
+        };
+        if let Some(mt) = mtype.filter(|v| !v.is_empty()) {
+            if mt.contains('/') {
+                if hit.media_type.is_empty() {
+                    hit.media_type = mt;
+                }
+            } else {
+                hit.media_kind = Some(mt);
+            }
+        }
+        if let Some(media) = media {
+            media.apply(&mut hit);
+        }
+        if !kinds.is_empty() && !kinds.iter().any(|k| k == &hit.kind) {
+            continue;
+        }
+        if since_ms.map(|since| hit.updated_at_ms < since).unwrap_or(false) {
+            continue;
+        }
+        if !filters.matches(&hit) {
+            continue;
+        }
+        hits.push(hit);
+    }
+    hits.sort_by(|a, b| {
+        b.term_frac
+            .partial_cmp(&a.term_frac)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.chunk_id.cmp(&b.chunk_id))
+    });
+    cap_per_doc(hits, PER_DOC_POOL_CAP, pool)
+}
+
 fn lexical_hits(
     conn: &Connection,
     schema: &Schema,
@@ -657,6 +1281,8 @@ fn lexical_hits(
     since_ms: Option<i64>,
     snippet_chars: i64,
     pool: i64,
+    filters: &Filters,
+    media: Option<&MediaIndex>,
 ) -> R<Vec<Hit>> {
     let fts = fts_query(q);
     if fts.is_empty() {
@@ -685,8 +1311,11 @@ fn lexical_hits(
     let mut stmt = conn.prepare(&sql).map_err(|e| {
         IndexError::io(format!("prepare lexical search: {e}"), json!({}))
     })?;
+    // Fetch a wider raw pool so filters + the per-doc cap still leave a
+    // full, diverse candidate pool (mega-doc chunks no longer crowd it).
+    let raw_pool = (pool * 4).clamp(pool, 16384);
     let rows = stmt
-        .query_map(rusqlite::params![fts, pool], |row| {
+        .query_map(rusqlite::params![fts, raw_pool], |row| {
             Ok(Hit {
                 chunk_id: row.get(0)?,
                 path: row.get(1)?,
@@ -711,6 +1340,11 @@ fn lexical_hits(
                 score: 0.0,
                 text: None,
                 term_frac: 0.0,
+                capture_ms: None,
+                lat: None,
+                lon: None,
+                media_tags: Vec::new(),
+            media_kind: None,
             })
         })
         .map_err(|e| IndexError::io(format!("lexical search: {e}"), json!({})))?;
@@ -732,8 +1366,17 @@ fn lexical_hits(
             let capped: String = snippet.chars().take(snippet_chars as usize).collect();
             hit.snippet = Some(capped);
         }
-        hit.lexical_rank = Some(hits.len());
+        if let Some(media) = media {
+            media.apply(&mut hit);
+        }
+        if !filters.matches(&hit) {
+            continue;
+        }
         hits.push(hit);
+    }
+    let mut hits = cap_per_doc(hits, PER_DOC_POOL_CAP, pool.max(0) as usize);
+    for (rank, hit) in hits.iter_mut().enumerate() {
+        hit.lexical_rank = Some(rank);
     }
     Ok(hits)
 }
@@ -770,6 +1413,8 @@ fn semantic_hits(
     kinds: &[String],
     since_ms: Option<i64>,
     pool: usize,
+    filters: &Filters,
+    media: Option<&MediaIndex>,
 ) -> R<Vec<Hit>> {
     let sql = format!(
         "SELECT c.chunk_id, c.path, c.content_id, c.ordinal, {start}, {end}, \
@@ -814,6 +1459,11 @@ fn semantic_hits(
                     score: 0.0,
                     text: None,
                     term_frac: 0.0,
+                    capture_ms: None,
+                    lat: None,
+                    lon: None,
+                    media_tags: Vec::new(),
+            media_kind: None,
                 },
                 row.get::<_, i64>(11)?,
                 row.get::<_, Vec<u8>>(12)?,
@@ -838,6 +1488,12 @@ fn semantic_hits(
         if hit.title.is_empty() {
             hit.title = title_of(&hit.path);
         }
+        if let Some(media) = media {
+            media.apply(&mut hit);
+        }
+        if !filters.matches(&hit) {
+            continue;
+        }
         hit.cosine = Some(cos);
         scored.push(hit);
     }
@@ -847,7 +1503,7 @@ fn semantic_hits(
             .partial_cmp(&a.cosine.unwrap_or(f64::MIN))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    scored.truncate(pool);
+    let mut scored = cap_per_doc(scored, PER_DOC_POOL_CAP, pool);
     for (rank, hit) in scored.iter_mut().enumerate() {
         hit.semantic_rank = Some(rank);
     }
@@ -1296,6 +1952,132 @@ fn ambiguous_handle(id: &str, matches: usize) -> IndexError {
     )
 }
 
+
+/// Handle fallback for media with caption/OCR chunks but no text chunks:
+/// ordinal 0 = caption, 1 = ocr. Returns the synthetic media chunk id.
+fn resolve_media_handle(conn: &Connection, prefix: &str, ordinal: i64) -> Option<String> {
+    let cols = table_columns(conn, "media_chunks");
+    if !cols.contains("content_id") {
+        return None;
+    }
+    let kind_col = if cols.contains("kind") {
+        "kind"
+    } else if cols.contains("chunk_kind") {
+        "chunk_kind"
+    } else {
+        return None;
+    };
+    let want_kind = if ordinal == 1 { "ocr" } else { "caption" };
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT DISTINCT content_id, {kind_col} FROM media_chunks \
+             WHERE substr(content_id, 1, ?1) = ?2 \
+                OR substr(content_id, instr(content_id, ':') + 1, ?1) = ?2 \
+             LIMIT 52"
+        ))
+        .ok()?;
+    let rows = stmt
+        .query_map(rusqlite::params![prefix.len() as i64, prefix], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .ok()?;
+    let matches: Vec<(String, String)> = rows
+        .flatten()
+        .map(|(cid, kind)| (cid, kind.unwrap_or_else(|| "caption".into())))
+        .collect();
+    let cids: HashSet<&str> = matches.iter().map(|(cid, _)| cid.as_str()).collect();
+    if cids.len() != 1 {
+        return None;
+    }
+    let (cid, _) = &matches[0];
+    let kind = matches
+        .iter()
+        .find(|(_, k)| k == want_kind)
+        .map(|(_, k)| k.clone())
+        .unwrap_or_else(|| matches[0].1.clone());
+    Some(format!("media:{cid}:{kind}"))
+}
+
+/// Fetch row for a synthetic media chunk id, in the same tuple shape as a
+/// text chunk row: (path, content_id, ordinal, start, end, text, kind,
+/// media_type, updated_at_ms, tags).
+#[allow(clippy::type_complexity)]
+fn fetch_media_row(
+    conn: &Connection,
+    chunk_id: &str,
+) -> Option<(String, String, i64, i64, i64, String, String, String, i64, Vec<String>)> {
+    let rest = chunk_id.strip_prefix("media:")?;
+    let (cid, kind) = rest.rsplit_once(':')?;
+    let cols = table_columns(conn, "media_chunks");
+    let text_col = ["text", "caption", "ocr", "body", "content"]
+        .iter()
+        .find(|c| cols.contains(**c))?;
+    let kind_col = if cols.contains("kind") {
+        "kind"
+    } else if cols.contains("chunk_kind") {
+        "chunk_kind"
+    } else {
+        return None;
+    };
+    let text: String = conn
+        .query_row(
+            &format!(
+                "SELECT {text_col} FROM media_chunks WHERE content_id = ?1 AND {kind_col} = ?2 LIMIT 1"
+            ),
+            rusqlite::params![cid, kind],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let meta_cols = table_columns(conn, "media_meta");
+    let (mpath, mtype, tags_json) = if meta_cols.contains("content_id") {
+        conn.query_row(
+            "SELECT path, media_type, tags_json FROM media_meta WHERE content_id = ?1 LIMIT 1",
+            rusqlite::params![cid],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .unwrap_or((None, None, None))
+    } else {
+        (None, None, None)
+    };
+    let (epath, ekind, emt, updated) = conn
+        .query_row(
+            "SELECT path, kind, media_type, updated_at_ms FROM entries WHERE content_id = ?1 LIMIT 1",
+            rusqlite::params![cid],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )
+        .unwrap_or((None, None, None, None));
+    let path = mpath.or(epath)?;
+    let media_type = emt
+        .filter(|v| !v.is_empty())
+        .or_else(|| mtype.filter(|v| v.contains('/')))
+        .unwrap_or_default();
+    Some((
+        path,
+        cid.to_string(),
+        if kind == "ocr" { 1 } else { 0 },
+        0,
+        text.len() as i64,
+        text,
+        ekind.unwrap_or_else(|| "file".into()),
+        media_type,
+        updated.unwrap_or(0),
+        parse_tags(tags_json),
+    ))
+}
+
 /// Resolve an id to a chunk_id: exact chunk_id, short handle
 /// (`<content-prefix>:<ordinal>`), or a unique chunk_id prefix. Returns
 /// None when nothing matches; ambiguity is a typed error.
@@ -1332,12 +2114,16 @@ fn resolve_chunk_id(conn: &Connection, id: &str) -> R<Option<String>> {
                     .map_err(|e| IndexError::io(format!("handle resolve: {e}"), json!({})))?;
                 let matches: Vec<String> = rows.flatten().collect();
                 return match matches.len() {
-                    0 => Ok(None),
+                    0 => Ok(resolve_media_handle(conn, prefix, ordinal)),
                     1 => Ok(Some(matches[0].clone())),
                     n => Err(ambiguous_handle(id, n)),
                 };
             }
         }
+    }
+    // Synthetic media chunk id from search: media:<content_id>:<kind>
+    if id.starts_with("media:") {
+        return Ok(Some(id.to_string()));
     }
     // Unique chunk_id prefix (instr, not LIKE: no wildcard surprises).
     if id.len() >= 6
@@ -1384,6 +2170,7 @@ fn compact_hit_value(
     desktop: &str,
     fields: &[String],
     evidence: Option<&(String, usize, usize)>,
+    show: ShowMedia,
 ) -> Value {
     let mut value = json!({
         "p": hit.path,
@@ -1398,6 +2185,32 @@ fn compact_hit_value(
     if let Some((text, start, end)) = evidence {
         value["e"] = json!(text);
         value["es"] = json!([start, end]);
+    }
+    // Media fields only when filtered/requested (token discipline: the
+    // default probe hit is byte-shape-identical to before).
+    if show.mt {
+        let mt = if hit.media_type.is_empty() {
+            hit.media_kind.as_deref().unwrap_or("")
+        } else {
+            &hit.media_type
+        };
+        if !mt.is_empty() {
+            value["mt"] = json!(mt);
+        }
+    }
+    if show.dt {
+        value["dt"] = json!(hit.capture_ms.unwrap_or(hit.updated_at_ms));
+    }
+    if show.geo {
+        if let (Some(lat), Some(lon)) = (hit.lat, hit.lon) {
+            value["geo"] = json!([(lat * 1e6).round() / 1e6, (lon * 1e6).round() / 1e6]);
+        }
+    }
+    if show.tg {
+        let tags = hit_tags(hit);
+        if !tags.is_empty() {
+            value["tg"] = json!(tags);
+        }
     }
     for field in fields {
         match field.as_str() {
@@ -1425,6 +2238,7 @@ fn compact_hit_value(
                     value["snippet"] = json!(snippet);
                 }
             }
+            "mt" | "dt" | "geo" | "tg" | "capture_ms" => {}
             "desktop" => value["desktop"] = json!(desktop),
             "vfs_ref" => value["vfs_ref"] = json!(format!("vfs://{desktop}/{}", hit.path)),
             _ => {}
@@ -1439,6 +2253,7 @@ fn hit_value(
     desktop: &str,
     fields: &[String],
     evidence: Option<&(String, usize, usize)>,
+    show: ShowMedia,
 ) -> Value {
     let age_days = ((now_ms() - hit.updated_at_ms).max(0) as f64) / 86_400_000.0;
     let freshness = (-age_days / 180.0).exp();
@@ -1478,9 +2293,22 @@ fn hit_value(
     if fields.iter().any(|f| f == "term_frac") {
         value["term_frac"] = json!(round4(hit.term_frac));
     }
+    // Full shape stays legacy-verbatim unless a media filter/field asks.
+    if show.any() {
+        value["capture_ms"] = json!(hit.capture_ms);
+        value["geo"] = match (hit.lat, hit.lon) {
+            (Some(lat), Some(lon)) => json!([lat, lon]),
+            _ => Value::Null,
+        };
+        value["media_tags"] = json!(hit_tags(hit));
+        value["media_kind"] = json!(hit.media_kind);
+    }
     if !fields.is_empty() {
         if let Value::Object(map) = value {
-            let keep: HashSet<&str> = fields.iter().map(String::as_str).collect();
+            let mut keep: HashSet<&str> = fields.iter().map(String::as_str).collect();
+            if show.any() {
+                keep.extend(["capture_ms", "geo", "media_tags", "media_kind"]);
+            }
             value = Value::Object(
                 map.into_iter()
                     .filter(|(k, _)| keep.contains(k.as_str()) || k == "id")
@@ -1527,6 +2355,18 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
         arg_i64(args, "max_tokens", if compact { 600 } else { 2000 }, 128, 16000) as usize;
     let kinds = arg_str_list(args, "kinds", 8);
     let fields = arg_str_list(args, "fields", 24);
+    let filters = parse_filters(args, &desktop.id)?;
+    let field = |names: &[&str]| fields.iter().any(|f| names.contains(&f.as_str()));
+    let show = ShowMedia {
+        mt: !filters.media_types.is_empty()
+            || !filters.exclude_media_types.is_empty()
+            || field(&["mt"]),
+        dt: filters.date_from_ms.is_some()
+            || filters.date_to_ms.is_some()
+            || field(&["dt", "capture_ms"]),
+        geo: filters.geo.is_some() || filters.bbox.is_some() || field(&["geo"]),
+        tg: !filters.tags.is_empty() || filters.facets_tags || field(&["tg"]),
+    };
     let since_ms = args.get("since_ms").and_then(Value::as_i64);
     let mut query_vector: Vec<f64> = args
         .get("query_vector")
@@ -1544,6 +2384,12 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
 
     let (conn, _path) = open_index(desktop)?;
     let schema = schema(&conn);
+    // Sidecars load only when they can matter; absent tables = empty maps.
+    let media = if filters.needs_media() || show.any() {
+        Some(load_media(&conn))
+    } else {
+        None
+    };
     let pool = ((offset + limit) * 8).clamp(64, 4096);
     let vectors_total = count(&conn, "SELECT count(*) FROM vectors");
     let model = pick_model(&conn, arg_str(args, "model"))?;
@@ -1588,14 +2434,45 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
 
     let mut by_chunk: HashMap<String, Hit> = HashMap::new();
     if mode != "knn" {
-        for hit in lexical_hits(&conn, &schema, q, &kinds, since_ms, snippet_chars, pool as i64)? {
+        for hit in lexical_hits(
+            &conn,
+            &schema,
+            q,
+            &kinds,
+            since_ms,
+            snippet_chars,
+            pool as i64,
+            &filters,
+            media.as_ref(),
+        )? {
             by_chunk.insert(hit.chunk_id.clone(), hit);
+        }
+    }
+    if mode != "knn" {
+        for hit in media_chunk_hits(
+            &conn,
+            &terms,
+            &kinds,
+            since_ms,
+            &filters,
+            media.as_ref(),
+            pool,
+        ) {
+            by_chunk.entry(hit.chunk_id.clone()).or_insert(hit);
         }
     }
     if semantic_available && mode != "lexical" {
         let model = model.clone().unwrap_or_default();
         for hit in semantic_hits(
-            &conn, &schema, &model, &query_vector, &kinds, since_ms, pool,
+            &conn,
+            &schema,
+            &model,
+            &query_vector,
+            &kinds,
+            since_ms,
+            pool,
+            &filters,
+            media.as_ref(),
         )? {
             match by_chunk.get_mut(&hit.chunk_id) {
                 Some(existing) => {
@@ -1676,6 +2553,11 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
         deduped.push(hit);
     }
     let total = deduped.len();
+    let facets = if filters.facets_tags {
+        Some(tag_facets(&deduped, 20))
+    } else {
+        None
+    };
     let mut page: Vec<Hit> = deduped.into_iter().skip(offset).take(limit).collect();
     let next_cursor = if offset + page.len() < total {
         Some((offset + page.len()).to_string())
@@ -1711,7 +2593,7 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
         let mut truncated = false;
         for (rank, hit) in page.iter().enumerate() {
             let evidence = evidence_for(hit, rank);
-            let value = compact_hit_value(hit, &desktop.id, &fields, evidence.as_ref());
+            let value = compact_hit_value(hit, &desktop.id, &fields, evidence.as_ref(), show);
             let len = value.to_string().len() + 1;
             if !values.is_empty() && (chars + len) / 4 > max_tokens {
                 truncated = true;
@@ -1757,6 +2639,9 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
         if fields.iter().any(|f| f == "duplicates_suppressed") {
             envelope["duplicates_suppressed"] = json!(duplicates);
         }
+        if let Some(facets) = &facets {
+            envelope["facets"] = facets.clone();
+        }
         // tok counts the actual compact payload chars/4 (structured value;
         // the mcp_content text is the same bytes once more on the wire).
         let tok = envelope.to_string().len() / 4;
@@ -1771,7 +2656,7 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
     let mut truncated = false;
     for (rank, hit) in page.iter().enumerate() {
         let evidence = evidence_for(hit, rank);
-        let value = hit_value(hit, &desktop.id, &fields, evidence.as_ref());
+        let value = hit_value(hit, &desktop.id, &fields, evidence.as_ref(), show);
         let len = value.to_string().len();
         if !values.is_empty() && (chars + len) / 4 > max_tokens {
             truncated = true;
@@ -1817,6 +2702,9 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
     });
     if mode_requested == "auto" {
         envelope["mode_effective"] = json!(mode);
+    }
+    if let Some(facets) = &facets {
+        envelope["facets"] = facets.clone();
     }
     Ok(envelope)
 }
@@ -1933,8 +2821,13 @@ fn index_fetch(args: &Value, desktop: &Desktop) -> R<Value> {
             match row {
                 Ok(values) => values,
                 Err(rusqlite::Error::QueryReturnedNoRows) => {
-                    missing.push(chunk_id.clone());
-                    continue;
+                    match fetch_media_row(&conn, chunk_id) {
+                        Some(values) => values,
+                        None => {
+                            missing.push(chunk_id.clone());
+                            continue;
+                        }
+                    }
                 }
                 Err(e) => {
                     return Err(IndexError::io(
@@ -2595,6 +3488,11 @@ mod compact_tests {
             score: 0.0250539471,
             text: None,
             term_frac: 1.0,
+            capture_ms: None,
+            lat: None,
+            lon: None,
+            media_tags: Vec::new(),
+            media_kind: None,
         }
     }
 
@@ -2616,7 +3514,7 @@ mod compact_tests {
             2,
         );
         let evidence = ("…the answer is here…".to_string(), 10usize, 30usize);
-        let value = compact_hit_value(&hit, "fpl", &[], Some(&evidence));
+        let value = compact_hit_value(&hit, "fpl", &[], Some(&evidence), ShowMedia::default());
         let keys: Vec<&str> = value
             .as_object()
             .unwrap()
@@ -2632,6 +3530,7 @@ mod compact_tests {
             "fpl",
             &["cid".to_string(), "components".to_string()],
             None,
+            ShowMedia::default(),
         );
         assert!(value["cid"].as_str().unwrap().starts_with("blake3:"));
         assert_eq!(value["components"]["term_frac"], json!(1.0));
@@ -2712,10 +3611,12 @@ mod compact_tests {
     }
 
     fn test_db() -> (Desktop, PathBuf) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
-            "soil-index-compact-test-{}-{}",
+            "soil-index-compact-test-{}-{}-{}",
             std::process::id(),
-            now_ms()
+            now_ms(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         ));
         let db_dir = root.join(".fungos");
         std::fs::create_dir_all(&db_dir).unwrap();
@@ -2860,6 +3761,211 @@ mod compact_tests {
         assert_eq!(value["max_chars"], json!(32768));
         assert!(value["items"][0]["text"].as_str().unwrap().contains("robbery"));
         std::fs::remove_dir_all(root).ok();
+    }
+
+
+    /// Synthetic Lane-A fixture: media_meta/media_tags populated, plus a
+    /// Lane-C media_chunks table the gateway must simply tolerate.
+    fn media_test_db() -> (Desktop, PathBuf) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "soil-index-media-test-{}-{}-{}",
+            std::process::id(),
+            now_ms(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let db_dir = root.join(".fungos");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let conn = Connection::open(db_dir.join("soil-index.sqlite3")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT, value TEXT);
+             INSERT INTO meta VALUES ('ready','1'),('generation','3');
+             CREATE TABLE entries (path TEXT, content_id TEXT, kind TEXT,
+               media_type TEXT, updated_at_ms INTEGER, version INTEGER, size INTEGER);
+             CREATE TABLE chunks (chunk_id TEXT, path TEXT, content_id TEXT,
+               ordinal INTEGER, span_start INTEGER, span_end INTEGER, text TEXT);
+             CREATE VIRTUAL TABLE chunks_fts USING fts5(chunk_id, path, text);
+             CREATE TABLE vectors (chunk_id TEXT, model TEXT, dimension INTEGER,
+               vector BLOB, norm REAL);
+             CREATE TABLE media_meta (content_id TEXT, path TEXT, media_type TEXT,
+               capture_ms INTEGER, lat REAL, lon REAL, camera TEXT, width INTEGER,
+               height INTEGER, duration_ms INTEGER, codec TEXT, tags_json TEXT, tag_src TEXT);
+             CREATE TABLE media_tags (content_id TEXT, tag TEXT, src TEXT);
+             CREATE TABLE media_chunks (content_id TEXT, chunk_kind TEXT, text TEXT);",
+        )
+        .unwrap();
+        // (path, cid-prefix, entry media_type, updated_ms, text)
+        let docs = [
+            ("photos/seattle-sunset.jpg", "1111aaaa", "image/jpeg", 1000,
+             "sunset over the marina sailboat harbor at golden hour"),
+            ("photos/portland-sunset.png", "2222bbbb", "image/png", 1000,
+             "sunset over the river marina bridge"),
+            ("video/dock.mp4", "3333cccc", "video/mp4", 1000,
+             "sailboat dock marina timelapse sunset"),
+            ("notes/marina.md", "4444dddd", "text/markdown", 1_700_000_000_000i64,
+             "marina sunset notes for the sailboat refit"),
+            ("marbles-fpl-snapshot.json", "5555eeee", "application/json", 1_700_000_000_000i64,
+             "marina sunset sailboat board snapshot state"),
+        ];
+        for (path, prefix, mt, updated, text) in &docs {
+            let content_id = format!("blake3:{prefix}1111bbbb2222cccc3333dddd4444eeee5555ffff6666000011112222");
+            let chunk_id = format!("{content_id}:0:0123456789abcdef");
+            conn.execute(
+                "INSERT INTO entries VALUES (?1,?2,'file',?3,?4,1,?5)",
+                rusqlite::params![path, content_id, mt, updated, text.len() as i64],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO chunks VALUES (?1,?2,?3,0,0,?4,?5)",
+                rusqlite::params![chunk_id, path, content_id, text.len() as i64, text],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO chunks_fts VALUES (?1,?2,?3)",
+                rusqlite::params![chunk_id, path, text],
+            ).unwrap();
+        }
+        let cid = |prefix: &str| format!("blake3:{prefix}1111bbbb2222cccc3333dddd4444eeee5555ffff6666000011112222");
+        // Seattle photo: capture 2023-11-14, updated long before (capture wins).
+        conn.execute("INSERT INTO media_meta VALUES (?1,'photos/seattle-sunset.jpg','image/jpeg',1700000000000,47.6062,-122.3321,'TestCam',4000,3000,NULL,NULL,'[\"sunset\",\"boat\"]','exif')",
+            rusqlite::params![cid("1111aaaa")]).unwrap();
+        conn.execute("INSERT INTO media_meta VALUES (?1,'photos/portland-sunset.png','image/png',1600000000000,45.5152,-122.6784,'TestCam',3000,2000,NULL,NULL,'[\"sunset\"]','exif')",
+            rusqlite::params![cid("2222bbbb")]).unwrap();
+        conn.execute("INSERT INTO media_meta VALUES (?1,'video/dock.mp4','video/mp4',1700000000000,47.61,-122.34,NULL,1920,1080,60000,'h264','[\"boat\"]','probe')",
+            rusqlite::params![cid("3333cccc")]).unwrap();
+        conn.execute("INSERT INTO media_tags VALUES (?1,'dock','vision')",
+            rusqlite::params![cid("3333cccc")]).unwrap();
+        conn.execute("INSERT INTO media_chunks VALUES (?1,'caption','a sailboat at sunset')",
+            rusqlite::params![cid("1111aaaa")]).unwrap();
+        // Coarse Lane-A category (not MIME) for the note.
+        conn.execute("INSERT INTO media_meta VALUES (?1,'notes/marina.md','text',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,'[]','ext')",
+            rusqlite::params![cid("4444dddd")]).unwrap();
+        // Caption-only image: entry + meta + media_chunk, no text chunk.
+        let butterfly = cid("6666ffff");
+        conn.execute("INSERT INTO entries VALUES ('photos/butterfly.jpg',?1,'file','image/jpeg',1000,1,12345)",
+            rusqlite::params![&butterfly]).unwrap();
+        conn.execute("INSERT INTO media_meta VALUES (?1,'photos/butterfly.jpg','image',1700000000000,47.6,-122.33,'TestCam',4000,3000,NULL,NULL,'[\"butterfly\"]','vision')",
+            rusqlite::params![&butterfly]).unwrap();
+        conn.execute("INSERT INTO media_chunks VALUES (?1,'caption','a swallowtail butterfly with spread wings')",
+            rusqlite::params![&butterfly]).unwrap();
+        (Desktop { id: "fpl".to_string(), root: root.clone() }, root)
+    }
+
+    fn search_paths(value: &Value) -> Vec<String> {
+        value["hits"].as_array().unwrap().iter()
+            .map(|h| h["p"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn media_filters_geo_date_tags_facets() {
+        let (desktop, root) = media_test_db();
+        let q = "marina sunset sailboat";
+        // Default: snapshot excluded on fpl, no media fields (token discipline).
+        let v = index_search(&json!({"q": q, "limit": 10}), &desktop).unwrap();
+        let paths = search_paths(&v);
+        assert!(!paths.iter().any(|p| p.contains("snapshot")), "{paths:?}");
+        assert!(paths.contains(&"notes/marina.md".to_string()));
+        for h in v["hits"].as_array().unwrap() {
+            assert!(h.get("mt").is_none() && h.get("dt").is_none()
+                && h.get("geo").is_none() && h.get("tg").is_none(), "{h}");
+        }
+        // Opt back in.
+        let v = index_search(&json!({"q": q, "limit": 10, "include_snapshots": true}), &desktop).unwrap();
+        assert!(search_paths(&v).iter().any(|p| p.contains("snapshot")));
+        // media_types bare prefix; mt shown, geo/tg/dt not.
+        let v = index_search(&json!({"q": q, "media_types": ["image"]}), &desktop).unwrap();
+        assert_eq!(search_paths(&v).len(), 2);
+        let h = &v["hits"][0];
+        assert!(h["mt"].as_str().unwrap().starts_with("image/"));
+        assert!(h.get("geo").is_none() && h.get("tg").is_none() && h.get("dt").is_none());
+        // exclude_media_types + exclude_paths.
+        let v = index_search(&json!({"q": q, "limit": 10, "exclude_media_types": ["image/*", "video/*"]}), &desktop).unwrap();
+        assert_eq!(search_paths(&v), vec!["notes/marina.md".to_string()]);
+        let v = index_search(&json!({"q": q, "limit": 10, "exclude_paths": ["photos/", "video/"]}), &desktop).unwrap();
+        assert_eq!(search_paths(&v), vec!["notes/marina.md".to_string()]);
+        // Geo radius around Seattle: photo + video, geo shown.
+        let v = index_search(&json!({"q": q, "geo": {"lat": 47.6062, "lon": -122.3321, "radius_km": 5}}), &desktop).unwrap();
+        let paths = search_paths(&v);
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(v["hits"][0]["geo"].is_array());
+        // Bbox around Portland (object + array forms).
+        let v = index_search(&json!({"q": q, "bbox": {"min_lat": 45.0, "max_lat": 46.0, "min_lon": -123.0, "max_lon": -122.0}}), &desktop).unwrap();
+        assert_eq!(search_paths(&v), vec!["photos/portland-sunset.png".to_string()]);
+        let v = index_search(&json!({"q": q, "bbox": [-123.0, 45.0, -122.0, 46.0]}), &desktop).unwrap();
+        assert_eq!(search_paths(&v), vec!["photos/portland-sunset.png".to_string()]);
+        // Date range: capture_ms wins for media (updated=1000), updated_at_ms
+        // fallback for the note; Portland capture (2020) falls out.
+        let v = index_search(&json!({"q": q, "limit": 10, "date_from_ms": 1690000000000i64, "date_to_ms": 1710000000000i64}), &desktop).unwrap();
+        let paths = search_paths(&v);
+        assert_eq!(paths.len(), 3, "{paths:?}");
+        assert!(!paths.iter().any(|p| p.contains("portland")));
+        assert!(v["hits"].as_array().unwrap().iter().all(|h| h["dt"].as_i64().unwrap() >= 1690000000000));
+        // Tags all vs any (tags_json + media_tags union: video has boat+dock).
+        let v = index_search(&json!({"q": q, "tags": ["sunset", "boat"]}), &desktop).unwrap();
+        assert_eq!(search_paths(&v), vec!["photos/seattle-sunset.jpg".to_string()]);
+        assert!(v["hits"][0]["tg"].as_array().unwrap().len() >= 2);
+        let v = index_search(&json!({"q": q, "limit": 10, "tags": ["sunset", "dock"], "tags_mode": "any"}), &desktop).unwrap();
+        assert_eq!(search_paths(&v).len(), 3);
+        // Facets: compact [tag,count] pairs over deduped filtered docs.
+        let v = index_search(&json!({"q": q, "limit": 10, "facets": "tags"}), &desktop).unwrap();
+        let facets = v["facets"]["tags"].as_array().unwrap();
+        assert!(facets.contains(&json!(["sunset", 2])), "{facets:?}");
+        assert!(facets.contains(&json!(["boat", 2])), "{facets:?}");
+        assert!(facets.contains(&json!(["dock", 1])), "{facets:?}");
+        // Coarse category + MIME subtype matching.
+        let v = index_search(&json!({"q": q, "limit": 10, "media_types": ["text"]}), &desktop).unwrap();
+        assert!(search_paths(&v).contains(&"notes/marina.md".to_string()), "{:?}", search_paths(&v));
+        let v = index_search(&json!({"q": q, "limit": 10, "media_types": ["json"], "include_snapshots": true}), &desktop).unwrap();
+        assert_eq!(search_paths(&v), vec!["marbles-fpl-snapshot.json".to_string()]);
+        let v = index_search(&json!({"q": q, "limit": 10, "exclude_media_types": ["json"]}), &desktop).unwrap();
+        assert!(!search_paths(&v).iter().any(|p| p.ends_with(".json")));
+        // Caption-only media is searchable and fetchable by handle.
+        let v = index_search(&json!({"q": "swallowtail butterfly wings", "media_types": ["image"]}), &desktop).unwrap();
+        assert_eq!(search_paths(&v), vec!["photos/butterfly.jpg".to_string()]);
+        assert!(v["hits"][0]["e"].as_str().unwrap().contains("butterfly"));
+        let handle = v["hits"][0]["h"].as_str().unwrap().to_string();
+        let f = index_fetch(&json!({"ids": [handle]}), &desktop).unwrap();
+        assert_eq!(f["items"][0]["p"], json!("photos/butterfly.jpg"));
+        assert!(f["items"][0]["t"].as_str().unwrap().contains("swallowtail"));
+        // Invalid filters are typed errors, never silent ignores.
+        assert!(index_search(&json!({"q": q, "geo": {"lat": 999, "lon": 0, "radius_km": 5}}), &desktop).is_err());
+        assert!(index_search(&json!({"q": q, "date_from_ms": 10, "date_to_ms": 5}), &desktop).is_err());
+        assert!(index_search(&json!({"q": q, "tags_mode": "some"}), &desktop).is_err());
+        assert!(index_search(&json!({"q": q, "facets": "camera"}), &desktop).is_err());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn media_filters_tolerate_absent_sidecars() {
+        // Pre-Lane-A DB (no media_* tables): entry metadata still filters,
+        // geo honestly returns nothing instead of erroring.
+        let (desktop, root) = test_db();
+        let v = index_search(
+            &json!({"q": "James Merrill sharing", "media_types": ["text/markdown"]}),
+            &desktop,
+        ).unwrap();
+        assert!(!v["hits"].as_array().unwrap().is_empty());
+        assert_eq!(v["hits"][0]["mt"], json!("text/markdown"));
+        let v = index_search(
+            &json!({"q": "James Merrill sharing", "geo": {"lat": 47.6, "lon": -122.3, "radius_km": 10}}),
+            &desktop,
+        ).unwrap();
+        assert_eq!(v["hits"].as_array().unwrap().len(), 0);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn snapshot_predicate_and_pool_cap() {
+        assert!(is_snapshot_path("marbles-fpl-snapshot.json"));
+        assert!(is_snapshot_path("data/marbles-source-20261208.json"));
+        assert!(is_snapshot_path("marbles-fpl-epics.json"));
+        assert!(is_snapshot_path("board-state.json"));
+        assert!(!is_snapshot_path("notes/snapshot-plan.md"));
+        assert!(!is_snapshot_path("data/config.json"));
+        // Cap: 10 chunks of one mega-doc + 5 singles, pool 8 -> 3 mega + 5.
+        let mut hits: Vec<Hit> = (0..10).map(|i| hit("mega.json", "blake3:mega", i)).collect();
+        hits.extend((0..5).map(|i| hit(&format!("doc{i}.md"), &format!("blake3:doc{i}"), 0)));
+        let capped = cap_per_doc(hits, PER_DOC_POOL_CAP, 8);
+        assert_eq!(capped.len(), 8);
+        assert_eq!(capped.iter().filter(|h| h.path == "mega.json").count(), 3);
     }
 
     #[test]
