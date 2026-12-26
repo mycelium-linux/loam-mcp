@@ -36,19 +36,47 @@ test("standby env parsing: named, legacy, duplicates rejected", () => {
   assert.deepEqual(gate.parseStandbys("", ""), []);
 });
 
-test("read-only classification is a closed list", () => {
+test("read-class classification is a closed list (reads + session-establish)", () => {
   const body = (value) => Buffer.from(JSON.stringify(value));
   for (const name of ["directors_list", "directors_get", "directors_inspect"]) {
-    assert.equal(gate.isReadOnlyMcp(body({ method: "tools/call", params: { name } })), true, name);
+    assert.equal(gate.isRoutableMcp(body({ method: "tools/call", params: { name } })), true, name);
   }
-  assert.equal(gate.isReadOnlyMcp(body({ method: "tools/list" })), true);
-  assert.equal(gate.isReadOnlyMcp(body({ method: "ping" })), true);
+  assert.equal(gate.isRoutableMcp(body({ method: "tools/list" })), true);
+  assert.equal(gate.isRoutableMcp(body({ method: "ping" })), true);
+  // Session-establish is routable/retryable (2026-12-26 soak seq97: pinned
+  // notifications/initialized 503'd on a restarting primary; split session
+  // init-primary/tool-pris worked all soak, so init may land anywhere
+  // capable and retry on transport/503/busy).
+  assert.equal(gate.isRoutableMcp(body({ method: "initialize", params: {} })), true);
+  assert.equal(gate.isRoutableMcp(body({ method: "notifications/initialized" })), true);
+  assert.equal(gate.isReadOnlyMcp, gate.isRoutableMcp, "back-compat alias");
   for (const name of ["directors_send", "directors_assign", "tasks_create", "vfs_write"]) {
-    assert.equal(gate.isReadOnlyMcp(body({ method: "tools/call", params: { name } })), false, name);
+    assert.equal(gate.isRoutableMcp(body({ method: "tools/call", params: { name } })), false, name);
   }
-  assert.equal(gate.isReadOnlyMcp(body({ method: "initialize" })), false);
-  assert.equal(gate.isReadOnlyMcp(Buffer.from("not json")), false);
-  assert.equal(gate.isReadOnlyMcp(body([{ method: "ping" }])), false);
+  // Closed list: no other notification/method becomes routable by analogy.
+  for (const method of ["notifications/cancelled", "notifications/progress", "resources/list", "prompts/get", "logging/setLevel"]) {
+    assert.equal(gate.isRoutableMcp(body({ method })), false, method);
+  }
+  assert.equal(gate.isRoutableMcp(Buffer.from("not json")), false);
+  assert.equal(gate.isRoutableMcp(body([{ method: "initialize" }])), false);
+  assert.equal(gate.isRoutableMcp(body([{ method: "ping" }])), false);
+});
+
+test("session-establish routes least-loaded; writes/OAuth stay pinned primary", () => {
+  const body = (value) => Buffer.from(JSON.stringify(value));
+  const route = (payload, entries = liveEntries()) =>
+    names(gate.routesFor("/mcp", gate.isRoutableMcp(body(payload)), entries));
+  assert.deepEqual(route({ method: "initialize", params: {} }), ["pris", "batty", "primary"]);
+  assert.deepEqual(route({ method: "notifications/initialized" }), ["pris", "batty", "primary"]);
+  assert.deepEqual(route({ method: "ping" }), ["pris", "batty", "primary"]);
+  // Primary down (restart window): init still has standby attempts first.
+  const down = liveEntries({ primary: entry({ ok: false, weight: 0, shed: true }) });
+  assert.deepEqual(route({ method: "initialize", params: {} }, down), ["pris", "batty", "primary"]);
+  assert.deepEqual(route({ method: "notifications/initialized" }, down), ["pris", "batty", "primary"]);
+  // Effectful + OAuth semantics untouched by the session-establish change.
+  assert.deepEqual(route({ method: "tools/call", params: { name: "directors_send" } }), ["primary"]);
+  assert.deepEqual(names(gate.routesFor("/token", true, liveEntries())), ["primary"]);
+  assert.deepEqual(names(gate.routesFor("/authorize", true, down)), ["primary"]);
 });
 
 test("retryable read failures: busy/deadline only", () => {
@@ -191,22 +219,41 @@ test("integration: load-ordered reads, pinned writes/OAuth, retry on busy+hang",
 
   assert.equal((await post("/mcp", directorsList)).origin, "pris");
   assert.equal((await post("/mcp", { method: "tools/list" })).origin, "pris");
+  // Session-establish follows read ordering, not the primary pin (seq97 fix).
+  const initialize = { jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2024-11-05" } };
+  const initialized = { jsonrpc: "2.0", method: "notifications/initialized" };
+  assert.equal((await post("/mcp", initialize)).origin, "pris");
+  assert.equal((await post("/mcp", initialized)).origin, "pris");
+  assert.equal((await post("/mcp", { method: "ping" })).origin, "pris");
   assert.equal((await post("/mcp", { method: "tools/call", params: { name: "directors_send" } })).origin, "primary");
   assert.equal((await post("/token", { grant_type: "x" })).origin, "primary");
 
   states.pris.mode = "busy";
   const retried = await post("/mcp", directorsList);
   assert.equal(retried.origin, "batty", "503/-32011 read retries next origin");
+  const initRetried = await post("/mcp", initialize);
+  assert.equal(initRetried.origin, "batty", "503 initialize retries next origin");
+  assert.equal(initRetried.status, 200);
+  const initializedRetried = await post("/mcp", initialized);
+  assert.equal(initializedRetried.origin, "batty", "503 notifications/initialized retries next origin");
+  assert.equal(initializedRetried.status, 200);
 
   states.pris.mode = "hang";
   const timedOut = await post("/mcp", directorsList);
   assert.equal(timedOut.origin, "batty", "bounded read timeout retries next origin");
+  const initTimedOut = await post("/mcp", initialized);
+  assert.equal(initTimedOut.origin, "batty", "bounded timeout retries notifications/initialized");
   states.pris.mode = "ok";
 
-  // Write must not replay even when primary answers busy.
+  // Write must not replay even when primary answers busy; session-establish
+  // in the same window is unaffected (never pinned to the busy primary).
   states.primary.mode = "busy";
   const write = await post("/mcp", { method: "tools/call", params: { name: "directors_send" } });
   assert.equal(write.status, 503);
   assert.equal(write.origin, "primary");
+  assert.equal((await post("/mcp", initialize)).origin, "pris");
+  assert.equal((await post("/mcp", initialized)).origin, "pris");
+  const oauth = await post("/token", { grant_type: "x" });
+  assert.equal(oauth.origin, "primary", "OAuth stays pinned even when primary busy");
   states.primary.mode = "ok";
 });

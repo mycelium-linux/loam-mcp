@@ -5,11 +5,15 @@
  * This is not a new control plane. It forwards the existing MCP/OAuth HTTP
  * contract to an origin chosen from gateway `/health` truth:
  *   - OAuth state endpoints are pinned to the primary, always;
- *   - read-only `/mcp` (directors_list/get/inspect, tools/list, ping) goes
+ *   - read-class `/mcp` (directors_list/get/inspect, tools/list, ping,
+ *     plus session-establish initialize / notifications/initialized) goes
  *     to the least-loaded capable origin by health `load.v1` weight
  *     (shed last), with bounded per-attempt timeout and retry to the next
  *     origin only on transport failure, HTTP 429/502/503/504, or JSON-RPC
- *     -32011/-32012 (busy/deadline) — reads are replay-safe;
+ *     -32011/-32012 (busy/deadline) — reads and session-establish are
+ *     replay-safe (2026-12-26 soak: init on primary + tool call on pris
+ *     split worked all soak; pinning init to a restarting primary was
+ *     the one 503, seq97 notifications/initialized primary_unavailable);
  *   - every other `/mcp` call (writes/effectful/unknown) is single-attempt
  *     on the primary, or on the best compatible standby only when the
  *     primary is unhealthy. Writes are never replayed to a second origin.
@@ -47,7 +51,12 @@ const PRIMARY_BIAS = Number(process.env.MCP_FAILOVER_PRIMARY_BIAS || 50);
 const REQUIRED_PROTOCOL = process.env.MCP_FAILOVER_REQUIRED_PROTOCOL || "2024-11-05";
 const OAUTH_STATE_PATHS = new Set(["/authorize", "/oauth/callback", "/consent", "/token", "/register", "/revoke"]);
 const READ_ONLY_TOOLS = new Set(["directors_list", "directors_get", "directors_inspect"]);
-const READ_ONLY_METHODS = new Set(["tools/list", "ping"]);
+// Read-class = routable + retryable: true reads plus session-establish.
+// initialize/notifications/initialized carry no tool effect and no OAuth
+// state; a retry after transport/503/busy just establishes the session on
+// the next origin (session split across origins proven in the soak).
+// Every other notification/method stays effectful-class below.
+const ROUTABLE_METHODS = new Set(["tools/list", "ping", "initialize", "notifications/initialized"]);
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
 const RETRYABLE_RPC = new Set([-32011, -32012]);
 
@@ -73,15 +82,19 @@ export function parseStandbys(list, legacySingle) {
   });
 }
 
-/** Read-only classification of an `/mcp` JSON-RPC body. Anything
+/** Read-class (routable/retryable) classification of an `/mcp` JSON-RPC
+ * body: read-only tools/methods + session-establish. Anything
  * unparseable or unlisted is effectful: single-attempt, never replayed. */
-export function isReadOnlyMcp(body) {
+export function isRoutableMcp(body) {
   let request;
   try { request = JSON.parse(body.toString("utf8")); } catch { return false; }
   if (!request || typeof request !== "object" || Array.isArray(request)) return false;
-  if (READ_ONLY_METHODS.has(request.method)) return true;
+  if (ROUTABLE_METHODS.has(request.method)) return true;
   return request.method === "tools/call" && READ_ONLY_TOOLS.has(request.params?.name);
 }
+
+/** Back-compat alias (pre session-establish name). */
+export const isReadOnlyMcp = isRoutableMcp;
 
 /** Retryable read failure: busy/deadline/dependency, never auth or
  * validation outcomes (deterministic on every origin). */
@@ -236,7 +249,7 @@ function elected(entries = health) {
   )[0] || null;
 }
 
-export function routesFor(pathname, readOnly = false, entries = health) {
+export function routesFor(pathname, routable = false, entries = health) {
   // OAuth state writes and token/consent endpoints exist only on the primary.
   if (OAUTH_STATE_PATHS.has(pathname)) {
     if (!PRIMARY) return { chosen: null, attempts: [], pinned: true };
@@ -244,7 +257,7 @@ export function routesFor(pathname, readOnly = false, entries = health) {
     // primary; a real fetch failure returns typed 503.
     return { chosen: PRIMARY, attempts: [PRIMARY], pinned: true, probeTimedOut: !healthy(PRIMARY, entries) };
   }
-  if (pathname === "/mcp" && readOnly) {
+  if (pathname === "/mcp" && routable) {
     // Eligible: primary always (last resort even if probe-shed/down),
     // standbys only healthy + compat-exact + not incapable.
     const standbys = STANDBYS.filter((origin) =>
@@ -259,6 +272,7 @@ export function routesFor(pathname, readOnly = false, entries = health) {
       attempts,
       pinned: true,
       readOnly: true,
+      routable: true,
       probeTimedOut: !healthy(PRIMARY, entries) && attempts[0] === PRIMARY,
     };
   }
@@ -367,8 +381,8 @@ const server = http.createServer(async (req, res) => {
     }));
   }
 
-  const readOnly = pathname === "/mcp" && isReadOnlyMcp(body);
-  const route = routesFor(pathname, readOnly);
+  const routable = pathname === "/mcp" && isRoutableMcp(body);
+  const route = routesFor(pathname, routable);
   if (!route.chosen || !route.attempts.length) {
     return reply(res, 503, { "content-type": "application/json", "retry-after": "2" }, JSON.stringify({
       error: "primary_unavailable",
@@ -381,10 +395,10 @@ const server = http.createServer(async (req, res) => {
   for (const [index, origin] of route.attempts.entries()) {
     const last = index === route.attempts.length - 1;
     try {
-      const upstream = await forward(origin, req, body, readOnly ? READ_TIMEOUT_MS : 120000);
+      const upstream = await forward(origin, req, body, routable ? READ_TIMEOUT_MS : 120000);
       upstream.headers["x-fpl-mcp-failover"] = origin.name;
-      if (readOnly && !last && isRetryableRead(upstream.status, upstream.body)) {
-        console.error(`read retry: ${origin.name} -> ${route.attempts[index + 1].name} (${pathname} status=${upstream.status})`);
+      if (routable && !last && isRetryableRead(upstream.status, upstream.body)) {
+        console.error(`routable retry: ${origin.name} -> ${route.attempts[index + 1].name} (${pathname} status=${upstream.status})`);
         lastUpstream = upstream;
         continue;
       }
@@ -392,12 +406,12 @@ const server = http.createServer(async (req, res) => {
       return reply(res, upstream.status, upstream.headers, upstream.body);
     } catch (error) {
       lastError = error;
-      if (origin === route.chosen && !readOnly) {
+      if (origin === route.chosen && !routable) {
         mark(origin, false, String(error?.message || error).slice(0, 160));
       }
-      // Transport failure: reads and non-stateful paths may try the next
+      // Transport failure: read-class and non-stateful paths may try the next
       // origin; effectful /mcp has a single attempt by construction.
-      if (!readOnly && route.pinned) break;
+      if (!routable && route.pinned) break;
     }
   }
   if (lastUpstream) {
