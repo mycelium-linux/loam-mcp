@@ -24,6 +24,18 @@
 //! media_type/tags/updated_at_ms, never an error. Compact hits gain
 //! mt/dt/geo/tg only when the matching filter is active or the field is
 //! requested, so the default probe payload is unchanged in shape.
+//! Text->media KNN (2026-12-25 final lane, GATEWAY-PATCH): `media:true`
+//! (canonical `mode:"knn"` + `media:true`) or a `media_types` entry with
+//! an `image/`/`audio/` prefix routes to exact cosine over Lane-C
+//! `media_vectors` (embeddinggemma-2, 768d) with the query embedded by
+//! the fleet omni endpoint (`LOAM_GATEWAY_OMNI_URL`, model
+//! `LOAM_GATEWAY_OMNI_MODEL`). Bare `image`/`audio` stays caption/OCR
+//! lexical search (Lane-B contract). Omni unconfigured/unreachable or
+//! media_vectors unpopulated is typed `unsupported` (-32004, reason
+//! omni_not_configured|omni_unreachable|media_vectors_not_populated),
+//! never fake hits and never Model2Vec vectors mixed into this space.
+//! Hits keep the compact contract: sc is cosine, e is caption (+OCR
+//! excerpt), mt always shown, dt/geo/tg only per the Lane-B rule.
 //! Generated snapshot/board-state JSON on fpl is excluded by default
 //! (include_snapshots:true opts back in) and candidate pools cap each
 //! document at 3 chunks so mega-docs cannot crowd out canonical docs.
@@ -402,6 +414,10 @@ fn state_value(desktop: &Desktop) -> Value {
                 "fts_rows": count(&conn, "SELECT count(*) FROM chunks_fts"),
                 "vectors": count(&conn, "SELECT count(*) FROM vectors"),
                 "vectors_by_model": Value::Object(vectors_by_model),
+                "media_vectors": count(&conn, "SELECT count(*) FROM media_vectors"),
+                "media_vectors_by_model": media_vectors_by_model(&conn),
+                "media_chunks": count(&conn, "SELECT count(*) FROM media_chunks"),
+                "omni": omni_status(),
                 "gateway_embedder": embedder_status(),
             })
         }
@@ -2319,6 +2335,587 @@ fn hit_value(
     value
 }
 
+
+// ---------------------------------------------------------------------------
+// Text->media KNN (final lane): omni query embed + exact cosine over
+// media_vectors. See module doc. HTTP is hand-rolled over TcpStream:
+// the omni endpoint is a fleet-local http service (agora tunnel
+// 127.0.0.1:18720 -> pris -> Spark, or pris LAN direct); reqwest here
+// is built without a TLS/blocking stack and index_search is sync.
+
+const MEDIA_MODEL_DEFAULT: &str = "google/embeddinggemma-2";
+
+fn omni_url() -> Option<String> {
+    std::env::var("LOAM_GATEWAY_OMNI_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn omni_model(requested: Option<&str>) -> String {
+    if let Some(model) = requested.filter(|m| !m.trim().is_empty()) {
+        return model.trim().to_string();
+    }
+    std::env::var("LOAM_GATEWAY_OMNI_MODEL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| MEDIA_MODEL_DEFAULT.to_string())
+}
+
+fn omni_status() -> Value {
+    match omni_url() {
+        Some(url) => json!({"configured": true, "url": url, "model": omni_model(None)}),
+        None => json!({"configured": false, "model": omni_model(None),
+                        "reason": "LOAM_GATEWAY_OMNI_URL unset"}),
+    }
+}
+
+fn media_vectors_by_model(conn: &Connection) -> Value {
+    let mut by_model = Map::new();
+    if table_columns(conn, "media_vectors").contains("model") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT model, dimension, count(*) FROM media_vectors GROUP BY model, dimension",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            }) {
+                for (model, dimension, n) in rows.flatten() {
+                    by_model.insert(model, json!({"dimension": dimension, "vectors": n}));
+                }
+            }
+        }
+    }
+    Value::Object(by_model)
+}
+
+/// Trigger: explicit `media:true` (canonical with mode:"knn"), or a
+/// media_types entry carrying an image//audio/ prefix (image/jpeg,
+/// image/*). Bare `image`/`audio` deliberately does NOT trigger: it is
+/// the Lane-B caption/OCR lexical route.
+fn media_knn_requested(args: &Value, filters: &Filters) -> bool {
+    if args.get("media").and_then(Value::as_bool).unwrap_or(false) {
+        return true;
+    }
+    filters.media_types.iter().any(|m| {
+        let m = m.trim().to_lowercase();
+        m.starts_with("image/") || m.starts_with("audio/")
+    })
+}
+
+fn omni_unsupported(desktop: &Desktop, reason: &str, message: String, extra: Value) -> IndexError {
+    let mut data = json!({
+        "desktop": desktop.id,
+        "reason": reason,
+        "omni": omni_status(),
+    });
+    if let (Value::Object(map), Value::Object(extra)) = (&mut data, extra) {
+        map.extend(extra);
+    }
+    IndexError::unsupported(message, data)
+}
+
+/// POST {model, input:[{text}], prompt_name:"SearchQuery"} to
+/// $LOAM_GATEWAY_OMNI_URL/v1/embeddings; returns the embedding.
+/// Any failure is typed unsupported (omni_unreachable), never faked.
+fn omni_embed_query(desktop: &Desktop, q: &str, model: &str) -> R<Vec<f64>> {
+    use std::io::{Read, Write};
+    let Some(base) = omni_url() else {
+        return Err(omni_unsupported(
+            desktop,
+            "omni_not_configured",
+            "media KNN needs LOAM_GATEWAY_OMNI_URL (fleet omni endpoint); \
+             refusing to fake media hits"
+                .to_string(),
+            json!({"media_model": model}),
+        ));
+    };
+    let unreachable = |detail: String| {
+        omni_unsupported(
+            desktop,
+            "omni_unreachable",
+            format!("omni query embed failed: {detail}"),
+            json!({"media_model": model}),
+        )
+    };
+    let rest = base.strip_prefix("http://").ok_or_else(|| {
+        unreachable(format!("only http:// omni URLs are supported, got {base}"))
+    })?;
+    let (authority, base_path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, String::new()),
+    };
+    let authority = if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    let addrs: Vec<std::net::SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(
+        &authority.as_str(),
+    )
+    .map_err(|e| unreachable(format!("resolve {authority}: {e}")))?
+    .collect();
+    let mut stream = None;
+    let mut last_err = String::new();
+    for addr in &addrs {
+        match std::net::TcpStream::connect_timeout(addr, std::time::Duration::from_secs(3)) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = format!("connect {addr}: {e}"),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| unreachable(last_err))?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .ok();
+    stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok();
+    let body = json!({
+        "model": model,
+        "input": [{"text": q}],
+        "prompt_name": "SearchQuery",
+    })
+    .to_string();
+    let request = format!(
+        "POST {base_path}/v1/embeddings HTTP/1.1\r\nHost: {authority}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| unreachable(format!("write: {e}")))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| unreachable(format!("read: {e}")))?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, mut payload) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| unreachable("malformed HTTP response".to_string()))?;
+    let status: u32 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if head.to_lowercase().contains("transfer-encoding: chunked") {
+        let mut decoded = String::new();
+        let mut rest = payload;
+        loop {
+            let Some((size_line, after)) = rest.split_once("\r\n") else { break };
+            let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else { break };
+            if size == 0 || after.len() < size {
+                break;
+            }
+            decoded.push_str(&after[..size]);
+            rest = after[size..].strip_prefix("\r\n").unwrap_or(&after[size..]);
+        }
+        payload = Box::leak(decoded.into_boxed_str());
+    }
+    if status != 200 {
+        let excerpt: String = payload.chars().take(200).collect();
+        return Err(unreachable(format!("omni HTTP {status}: {excerpt}")));
+    }
+    let value: Value = serde_json::from_str(payload)
+        .map_err(|e| unreachable(format!("omni JSON parse: {e}")))?;
+    let embedding = value["data"][0]["embedding"]
+        .as_array()
+        .ok_or_else(|| unreachable("omni response has no data[0].embedding".to_string()))?;
+    let vector: Vec<f64> = embedding.iter().filter_map(Value::as_f64).collect();
+    if vector.is_empty() || vector.len() != embedding.len() {
+        return Err(unreachable("omni embedding empty or non-numeric".to_string()));
+    }
+    Ok(vector)
+}
+
+/// Caption/OCR text per content_id from media_chunks (kind|chunk_kind,
+/// text column), tolerant of absence.
+fn media_texts(conn: &Connection) -> HashMap<String, (Option<String>, Option<String>)> {
+    let mut out: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    let cols = table_columns(conn, "media_chunks");
+    if !cols.contains("content_id") {
+        return out;
+    }
+    let Some(text_col) = ["text", "caption", "ocr", "body", "content"]
+        .iter()
+        .find(|c| cols.contains(**c))
+    else {
+        return out;
+    };
+    let kind_expr = if cols.contains("kind") {
+        "kind"
+    } else if cols.contains("chunk_kind") {
+        "chunk_kind"
+    } else {
+        "'caption'"
+    };
+    let sql = format!("SELECT content_id, {kind_expr}, {text_col} FROM media_chunks");
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        }) {
+            for (cid, kind, text) in rows.flatten() {
+                let Some(text) = text.filter(|t| !t.trim().is_empty()) else { continue };
+                let entry = out.entry(cid).or_default();
+                if kind.as_deref() == Some("ocr") {
+                    entry.1 = Some(text);
+                } else if entry.0.is_none() {
+                    entry.0 = Some(text);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Media KNN search: exact cosine over media_vectors joined to entries
+/// (orphan sidecar rows are never cited), Lane-B filters applied,
+/// compact/full envelopes in the existing contract.
+#[allow(clippy::too_many_arguments)]
+fn media_knn_search(
+    args: &Value,
+    desktop: &Desktop,
+    conn: &Connection,
+    q: &str,
+    compact: bool,
+    limit: usize,
+    offset: usize,
+    evidence_chars: usize,
+    max_tokens: usize,
+    kinds: &[String],
+    fields: &[String],
+    filters: &Filters,
+    show: ShowMedia,
+    since_ms: Option<i64>,
+    caller_vector: &[f64],
+) -> R<Value> {
+    let model = omni_model(arg_str(args, "model"));
+    let cols = table_columns(conn, "media_vectors");
+    if !cols.contains("content_id") || !cols.contains("vector") {
+        return Err(omni_unsupported(
+            desktop,
+            "media_vectors_not_populated",
+            format!("media vectors not populated for desktop {}", desktop.id),
+            json!({"media_model": model, "media_vectors": 0}),
+        ));
+    }
+    let dim_expr = if cols.contains("dimension") { "mv.dimension" } else { "NULL" };
+    let mt_expr = if cols.contains("media_type") { "mv.media_type" } else { "NULL" };
+    let model_filter = if cols.contains("model") {
+        "WHERE mv.model = ?1"
+    } else {
+        ""
+    };
+    let tags_expr = if table_columns(conn, "entries").contains("tags") {
+        "e.tags"
+    } else {
+        "NULL"
+    };
+    let sql = format!(
+        "SELECT mv.content_id, {dim_expr}, mv.vector, {mt_expr}, \
+         e.path, e.kind, e.media_type, e.updated_at_ms, {tags_expr} \
+         FROM media_vectors mv JOIN entries e ON e.content_id = mv.content_id \
+         {model_filter} ORDER BY e.path"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| IndexError::io(format!("prepare media knn: {e}"), json!({})))?;
+    let rows = if cols.contains("model") {
+        stmt.query_map(rusqlite::params![model], media_vector_row)
+    } else {
+        stmt.query_map([], media_vector_row)
+    }
+    .map_err(|e| IndexError::io(format!("media knn: {e}"), json!({})))?;
+    let mut candidates = Vec::new();
+    for row in rows {
+        candidates.push(row.map_err(|e| IndexError::io(format!("media knn row: {e}"), json!({})))?);
+    }
+    if candidates.is_empty() {
+        return Err(omni_unsupported(
+            desktop,
+            "media_vectors_not_populated",
+            format!(
+                "no media_vectors for model {model} on desktop {} (never mixing vector spaces)",
+                desktop.id
+            ),
+            json!({"media_model": model,
+                   "media_vectors_by_model": media_vectors_by_model(conn)}),
+        ));
+    }
+    let vectors_total = candidates.len() as i64;
+    // Caller vector wins only in the same space (dimension checked per
+    // row below); otherwise embed via omni. No silent fallback.
+    let (query_vector, source): (Vec<f64>, &str) = if caller_vector.is_empty() {
+        (omni_embed_query(desktop, q, &model)?, "omni")
+    } else {
+        (caller_vector.to_vec(), "query_vector")
+    };
+    let media = load_media(conn);
+    let texts = media_texts(conn);
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut dim_mismatch = 0usize;
+    for (cid, dimension, blob, mv_mt, path, kind, entry_mt, updated, entry_tags) in candidates {
+        let dim = dimension.unwrap_or((blob.len() / 4) as i64);
+        let Some(vector) = decode_vector(&blob, dim) else { continue };
+        if vector.len() != query_vector.len() {
+            dim_mismatch += 1;
+            continue;
+        }
+        let norm = vector.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+        let Some(cos) = cosine(&query_vector, &vector, norm) else { continue };
+        let (caption, ocr) = texts.get(&cid).cloned().unwrap_or_default();
+        let mut hit = Hit {
+            chunk_id: format!("media:{cid}:caption"),
+            title: title_of(&path),
+            path,
+            content_id: cid,
+            ordinal: 0,
+            start: 0,
+            end: caption.as_deref().map(|c| c.len() as i64).unwrap_or(0),
+            offsets_estimated: false,
+            tags: parse_tags(entry_tags),
+            kind: kind.unwrap_or_else(|| "file".into()),
+            media_type: entry_mt
+                .filter(|v| !v.is_empty())
+                .or_else(|| mv_mt.filter(|v| v.contains('/')))
+                .unwrap_or_default(),
+            updated_at_ms: updated.unwrap_or(0),
+            snippet: ocr,
+            bm25: None,
+            lexical_rank: None,
+            cosine: Some(cos),
+            semantic_rank: None,
+            score: cos,
+            text: caption,
+            term_frac: 0.0,
+            capture_ms: None,
+            lat: None,
+            lon: None,
+            media_tags: Vec::new(),
+            media_kind: None,
+        };
+        media.apply(&mut hit);
+        hit.media_tags.sort();
+        hit.media_tags.dedup();
+        if !kinds.is_empty() && !kinds.iter().any(|k| k == &hit.kind) {
+            continue;
+        }
+        if since_ms.map(|since| hit.updated_at_ms < since).unwrap_or(false) {
+            continue;
+        }
+        if !filters.matches(&hit) {
+            continue;
+        }
+        hits.push(hit);
+    }
+    if hits.is_empty() && dim_mismatch > 0 {
+        return Err(omni_unsupported(
+            desktop,
+            "media_vector_dimension_mismatch",
+            format!(
+                "query vector dim {} does not match media_vectors dim on desktop {}",
+                query_vector.len(),
+                desktop.id
+            ),
+            json!({"media_model": model, "query_vector_dims": query_vector.len()}),
+        ));
+    }
+    hits.sort_by(|a, b| {
+        b.cosine
+            .unwrap_or(f64::MIN)
+            .partial_cmp(&a.cosine.unwrap_or(f64::MIN))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    // One hit per content (duplicate entry paths share a vector).
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut deduped: Vec<Hit> = Vec::new();
+    let mut duplicates = 0usize;
+    for hit in hits {
+        if !seen.insert(hit.content_id.clone()) {
+            duplicates += 1;
+            continue;
+        }
+        deduped.push(hit);
+    }
+    for (rank, hit) in deduped.iter_mut().enumerate() {
+        hit.semantic_rank = Some(rank);
+    }
+    let total = deduped.len();
+    let facets = if filters.facets_tags {
+        Some(tag_facets(&deduped, 20))
+    } else {
+        None
+    };
+    let page: Vec<Hit> = deduped.into_iter().skip(offset).take(limit).collect();
+    let next_cursor = if offset + page.len() < total {
+        Some((offset + page.len()).to_string())
+    } else {
+        None
+    };
+    // Evidence: caption first, OCR excerpt appended within budget.
+    let evidence_for = |hit: &Hit, rank: usize| -> Option<(String, usize, usize)> {
+        if evidence_chars == 0 {
+            return None;
+        }
+        let budget = if rank == 0 { evidence_chars } else { (evidence_chars / 2).max(40) };
+        let caption = hit.text.as_deref().unwrap_or("");
+        let ocr = hit.snippet.as_deref().unwrap_or("");
+        let mut text = String::new();
+        if !caption.is_empty() {
+            let cap_budget = if ocr.is_empty() { budget } else { budget * 3 / 5 };
+            text.extend(caption.chars().take(cap_budget));
+        }
+        if !ocr.is_empty() && ocr != caption {
+            if !text.is_empty() {
+                text.push_str(" OCR: ");
+            }
+            let remaining = budget.saturating_sub(text.chars().count());
+            text.extend(ocr.chars().take(remaining));
+        }
+        if text.is_empty() {
+            None
+        } else {
+            let len = text.len();
+            Some((text, 0, len))
+        }
+    };
+    let meta = meta_map(conn);
+    let generation = meta.get("generation").and_then(|v| v.parse::<i64>().ok());
+    let semantic = json!({
+        "available": true,
+        "model": model,
+        "vectors": vectors_total,
+        "source": source,
+        "dimension": query_vector.len(),
+        "reason": Value::Null,
+    });
+    if compact {
+        let mut values = Vec::new();
+        let mut chars = 160usize;
+        let mut truncated = false;
+        for (rank, hit) in page.iter().enumerate() {
+            let evidence = evidence_for(hit, rank);
+            let mut value = compact_hit_value(hit, &desktop.id, fields, evidence.as_ref(), show);
+            // Auto tags can number in the dozens; cap tg in media mode.
+            if let Some(tg) = value.get_mut("tg").and_then(Value::as_array_mut) {
+                tg.truncate(12);
+            }
+            let len = value.to_string().len() + 1;
+            if !values.is_empty() && (chars + len) / 4 > max_tokens {
+                truncated = true;
+                break;
+            }
+            chars += len;
+            values.push(value);
+        }
+        let mut envelope = json!({
+            "desktop": desktop.id,
+            "mode": "knn",
+            "media": true,
+            "sem": true,
+            "total": total,
+            "trunc": truncated,
+            "tok": 0,
+            "hits": values,
+        });
+        if let Some(generation) = generation {
+            envelope["gen"] = json!(generation);
+        }
+        if let Some(next) = &next_cursor {
+            envelope["next"] = json!(next);
+        }
+        if fields.iter().any(|f| f == "semantic") {
+            envelope["semantic"] = semantic;
+        }
+        if fields.iter().any(|f| f == "duplicates_suppressed") {
+            envelope["duplicates_suppressed"] = json!(duplicates);
+        }
+        if let Some(facets) = &facets {
+            envelope["facets"] = facets.clone();
+        }
+        let tok = envelope.to_string().len() / 4;
+        envelope["tok"] = json!(tok);
+        return Ok(envelope);
+    }
+    let mut values = Vec::new();
+    let mut chars = 0usize;
+    let mut truncated = false;
+    for (rank, hit) in page.iter().enumerate() {
+        let evidence = evidence_for(hit, rank);
+        let value = hit_value(hit, &desktop.id, fields, evidence.as_ref(), show);
+        let len = value.to_string().len();
+        if !values.is_empty() && (chars + len) / 4 > max_tokens {
+            truncated = true;
+            break;
+        }
+        chars += len;
+        values.push(value);
+    }
+    let mut envelope = json!({
+        "provider": "soil:index",
+        "desktop": desktop.id,
+        "q": q,
+        "mode": "knn",
+        "media": true,
+        "semantic": semantic,
+        "hits": values,
+        "total": total,
+        "duplicates_suppressed": duplicates,
+        "next_cursor": next_cursor,
+        "truncated_by_max_tokens": truncated,
+        "token_estimate": chars / 4,
+        "receipt": {
+            "desktop": desktop.id,
+            "root": desktop.root.display().to_string(),
+            "generation": generation,
+            "rebuilt_at_ms": meta.get("rebuilt_at_ms").and_then(|v| v.parse::<i64>().ok()),
+        },
+    });
+    if let Some(facets) = &facets {
+        envelope["facets"] = facets.clone();
+    }
+    Ok(envelope)
+}
+
+#[allow(clippy::type_complexity)]
+fn media_vector_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(
+    String,
+    Option<i64>,
+    Vec<u8>,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+)> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
 fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
     let q = arg_str(args, "q")
         .or_else(|| arg_str(args, "query"))
@@ -2391,6 +2988,29 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
         None
     };
     let pool = ((offset + limit) * 8).clamp(64, 4096);
+    // Text->media KNN branch (media:true / image|audio media_types):
+    // bypasses the text Model2Vec space entirely.
+    if media_knn_requested(args, &filters) {
+        let mut show = show;
+        show.mt = true;
+        return media_knn_search(
+            args,
+            desktop,
+            &conn,
+            q,
+            compact,
+            limit,
+            offset,
+            evidence_chars,
+            max_tokens,
+            &kinds,
+            &fields,
+            &filters,
+            show,
+            since_ms,
+            &query_vector,
+        );
+    }
     let vectors_total = count(&conn, "SELECT count(*) FROM vectors");
     let model = pick_model(&conn, arg_str(args, "model"))?;
 
@@ -3966,6 +4586,136 @@ mod compact_tests {
         let capped = cap_per_doc(hits, PER_DOC_POOL_CAP, 8);
         assert_eq!(capped.len(), 8);
         assert_eq!(capped.iter().filter(|h| h.path == "mega.json").count(), 3);
+    }
+
+
+    #[test]
+    fn media_knn_cosine_filters_and_unsupported() {
+        let (desktop, root) = media_test_db();
+        let cid = |prefix: &str| {
+            format!("blake3:{prefix}1111bbbb2222cccc3333dddd4444eeee5555ffff6666000011112222")
+        };
+        let blob = |v: [f32; 4]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        {
+            let conn = Connection::open(root.join(".fungos/soil-index.sqlite3")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE media_vectors (content_id TEXT, model TEXT, dimension INTEGER,
+                   vector BLOB, embed_key TEXT, media_type TEXT, created_at_ms INTEGER);",
+            )
+            .unwrap();
+            for (prefix, mt, v) in [
+                ("1111aaaa", "image/jpeg", [1.0f32, 0.0, 0.0, 0.0]),
+                ("2222bbbb", "image/png", [0.0, 1.0, 0.0, 0.0]),
+                ("6666ffff", "image/jpeg", [0.7071, 0.7071, 0.0, 0.0]),
+                // Orphan sidecar row: no entries row, never cited.
+                ("9999zzzz", "image/jpeg", [1.0, 0.0, 0.0, 0.0]),
+            ] {
+                conn.execute(
+                    "INSERT INTO media_vectors VALUES (?1,'google/embeddinggemma-2',4,?2,'k',?3,0)",
+                    rusqlite::params![cid(prefix), blob(v), mt],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO media_chunks VALUES (?1,'ocr','SS MARINA')",
+                rusqlite::params![cid("1111aaaa")],
+            )
+            .unwrap();
+        }
+        // knn+media with caller vector in the media space: cosine order,
+        // caption+OCR evidence, mt shown, dt/geo/tg withheld (Lane-B rule).
+        let v = index_search(
+            &json!({"q": "sailboat sunset", "mode": "knn", "media": true,
+                    "query_vector": [1.0, 0.0, 0.0, 0.0], "limit": 5}),
+            &desktop,
+        )
+        .unwrap();
+        assert_eq!(v["mode"], json!("knn"));
+        assert_eq!(v["media"], json!(true));
+        assert_eq!(v["sem"], json!(true));
+        assert_eq!(
+            search_paths(&v),
+            vec![
+                "photos/seattle-sunset.jpg".to_string(),
+                "photos/butterfly.jpg".to_string(),
+                "photos/portland-sunset.png".to_string(),
+            ]
+        );
+        let h = &v["hits"][0];
+        assert_eq!(h["sc"], json!(1.0));
+        assert_eq!(h["mt"], json!("image/jpeg"));
+        assert!(h["e"].as_str().unwrap().contains("sailboat at sunset"));
+        assert!(h["e"].as_str().unwrap().contains("OCR: SS MARINA"));
+        assert!(h.get("dt").is_none() && h.get("geo").is_none() && h.get("tg").is_none());
+        // media_types image/* prefix triggers the same branch + filters.
+        let v = index_search(
+            &json!({"q": "sailboat", "media_types": ["image/png"],
+                    "query_vector": [1.0, 0.0, 0.0, 0.0]}),
+            &desktop,
+        )
+        .unwrap();
+        assert_eq!(search_paths(&v), vec!["photos/portland-sunset.png".to_string()]);
+        // Geo + tags + facets compose with KNN ranking.
+        let v = index_search(
+            &json!({"q": "sailboat", "mode": "knn", "media": true,
+                    "query_vector": [1.0, 0.0, 0.0, 0.0],
+                    "geo": {"lat": 47.6062, "lon": -122.3321, "radius_km": 5},
+                    "tags": ["sunset"], "facets": "tags"}),
+            &desktop,
+        )
+        .unwrap();
+        assert_eq!(search_paths(&v), vec!["photos/seattle-sunset.jpg".to_string()]);
+        assert!(v["hits"][0]["geo"].is_array());
+        assert!(v["hits"][0]["tg"].is_array());
+        assert!(v["facets"]["tags"].is_array());
+        // Date filter on capture_ms.
+        let v = index_search(
+            &json!({"q": "sailboat", "mode": "knn", "media": true,
+                    "query_vector": [1.0, 0.0, 0.0, 0.0],
+                    "date_from_ms": 1690000000000i64}),
+            &desktop,
+        )
+        .unwrap();
+        assert!(!search_paths(&v).iter().any(|p| p.contains("portland")));
+        assert!(v["hits"][0]["dt"].as_i64().unwrap() >= 1690000000000);
+        // Dimension mismatch is typed unsupported, never mixed/faked.
+        let err = index_search(
+            &json!({"q": "sailboat", "mode": "knn", "media": true,
+                    "query_vector": [1.0, 0.0]}),
+            &desktop,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, "unsupported");
+        assert_eq!(err.data["reason"], json!("media_vector_dimension_mismatch"));
+        // Unknown media model: unsupported, no cross-model mixing.
+        let err = index_search(
+            &json!({"q": "sailboat", "mode": "knn", "media": true,
+                    "model": "other/model", "query_vector": [1.0, 0.0, 0.0, 0.0]}),
+            &desktop,
+        )
+        .unwrap_err();
+        assert_eq!(err.data["reason"], json!("media_vectors_not_populated"));
+        // Bare `image` stays caption lexical (Lane-B contract).
+        let v = index_search(
+            &json!({"q": "swallowtail butterfly wings", "media_types": ["image"]}),
+            &desktop,
+        )
+        .unwrap();
+        assert_eq!(search_paths(&v), vec!["photos/butterfly.jpg".to_string()]);
+        assert!(v.get("media").is_none());
+        std::fs::remove_dir_all(root).ok();
+
+        // No media_vectors table at all: typed unsupported.
+        let (desktop, root) = test_db();
+        let err = index_search(
+            &json!({"q": "boat", "mode": "knn", "media": true,
+                    "query_vector": [1.0, 0.0, 0.0, 0.0]}),
+            &desktop,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, "unsupported");
+        assert_eq!(err.data["reason"], json!("media_vectors_not_populated"));
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
