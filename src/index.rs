@@ -1009,12 +1009,14 @@ fn text_tokens(text: &str) -> HashSet<String> {
 }
 
 /// Weighted fraction of distinct query terms present in chunk text or
-/// path. Presence is token equality, a >=4-char prefix relation either
-/// way (burn/burning), or substring for identifier terms. A contiguous
-/// phrase match of the term sequence adds a capped bonus.
-fn term_frac(terms: &[QTerm], text: &str, path: &str) -> f64 {
+/// path, plus the entity-only fraction. Presence is token equality, a
+/// >=4-char prefix relation either way (burn/burning), or substring for
+/// identifier terms. A contiguous phrase match of the term sequence adds
+/// a capped bonus. Entity fraction is 1.0 when the query has no entity
+/// terms (no penalty applies).
+fn term_frac(terms: &[QTerm], text: &str, path: &str) -> (f64, f64) {
     if terms.is_empty() {
-        return 0.0;
+        return (0.0, 1.0);
     }
     let mut tokens = text_tokens(text);
     tokens.extend(text_tokens(path));
@@ -1022,8 +1024,13 @@ fn term_frac(terms: &[QTerm], text: &str, path: &str) -> f64 {
     let lower_path = path.to_lowercase();
     let mut present_weight = 0.0;
     let mut total_weight = 0.0;
+    let mut entity_present = 0.0;
+    let mut entity_total = 0.0;
     for qterm in terms {
         total_weight += qterm.weight;
+        if qterm.entity {
+            entity_total += qterm.weight;
+        }
         let term = &qterm.term;
         let present = tokens.contains(term)
             || (term.len() >= 4
@@ -1034,6 +1041,9 @@ fn term_frac(terms: &[QTerm], text: &str, path: &str) -> f64 {
                 && (lower_text.contains(term.as_str()) || lower_path.contains(term.as_str())));
         if present {
             present_weight += qterm.weight;
+            if qterm.entity {
+                entity_present += qterm.weight;
+            }
         }
     }
     let mut frac = present_weight / total_weight;
@@ -1052,7 +1062,12 @@ fn term_frac(terms: &[QTerm], text: &str, path: &str) -> f64 {
             frac = (frac + 0.2).min(1.0);
         }
     }
-    frac
+    let entity_frac = if entity_total > 0.0 {
+        entity_present / entity_total
+    } else {
+        1.0
+    };
+    (frac, entity_frac)
 }
 
 /// Near-duplicate key: FNV-1a over the first 2048 chars of normalized text
@@ -1619,17 +1634,23 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
 
     // Exact-term boost + near-dupe keys need chunk text; fetch it for the
     // top candidate pool only (page hits beyond the pool fetch on demand
-    // for evidence below). Boost: score *= 1 + 1.5 * weighted term
-    // fraction, so an all-terms chunk beats a semantically-near chunk
-    // missing the entity (the F6/F7/P1 hybrid regression). Pure knn is
-    // exempt: the caller asked for cosine order explicitly.
+    // for evidence below). Boost: score *= 1 + 2.5 * weighted term
+    // fraction, and a chunk containing none of the query's entity terms
+    // is penalized 0.45x — measured live, 1.5x alone left a semantic
+    // rank-0 robbery HTML chunk (term_frac 0.17, no Merrill) on top of
+    // the F7 entity query. Pure knn is exempt: the caller asked for
+    // cosine order explicitly.
     let enrich = hits.len().min(256);
     load_hit_texts(&conn, &mut hits[..enrich]);
     if mode != "knn" && !terms.is_empty() {
         for hit in hits[..enrich].iter_mut() {
             if let Some(text) = &hit.text {
-                hit.term_frac = term_frac(&terms, text, &hit.path);
-                hit.score *= 1.0 + 1.5 * hit.term_frac;
+                let (frac, entity_frac) = term_frac(&terms, text, &hit.path);
+                hit.term_frac = frac;
+                hit.score *= 1.0 + 2.5 * frac;
+                if entity_frac == 0.0 {
+                    hit.score *= 0.45;
+                }
             }
         }
         hits.sort_by(by_score);
@@ -2637,20 +2658,26 @@ mod compact_tests {
     #[test]
     fn term_frac_weights_entities_and_phrase() {
         let terms = parse_query_terms("James Merrill sharing boundary");
-        let all = term_frac(
+        let (all, entity) = term_frac(
             &terms,
             "James Merrill sharing boundary is FPL plus Mycelium only.",
             "notes/x.md",
         );
         assert_eq!(all, 1.0);
-        let none = term_frac(&terms, "a robbery report from Auburn", "raw/x.html");
+        assert_eq!(entity, 1.0);
+        let (none, entity) = term_frac(&terms, "a robbery report from Auburn", "raw/x.html");
         assert_eq!(none, 0.0);
-        // Entity terms weigh double: Merrill alone is 2/(2+2+1+1).
-        let partial = term_frac(&terms, "Merrill attended", "notes/y.md");
+        assert_eq!(entity, 0.0);
+        // Entity terms weigh double: Merrill alone is 2/(2+2+1+1), and
+        // half the entity weight.
+        let (partial, entity) = term_frac(&terms, "Merrill attended", "notes/y.md");
         assert!((partial - 2.0 / 6.0).abs() < 1e-9);
-        // Prefix relation counts (burn ~ burning).
+        assert!((entity - 0.5).abs() < 1e-9);
+        // Prefix relation counts (burn ~ burning); no entities, no penalty.
         let terms = parse_query_terms("burning money stalls");
-        assert!(term_frac(&terms, "agents burn money and stall", "a.md") > 0.9);
+        let (frac, entity) = term_frac(&terms, "agents burn money and stall", "a.md");
+        assert!(frac > 0.9);
+        assert_eq!(entity, 1.0);
     }
 
     #[test]
