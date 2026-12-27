@@ -14,8 +14,15 @@ while ! "$LOAMD" ping --socket "$SOCKET" >/dev/null 2>&1; do
   sleep 0.1
 done
 
-if "$LOAMD" image status "$IMAGE" --socket "$SOCKET" >/dev/null 2>&1; then
-  echo "image $IMAGE already attached"
-  exit 0
+if status=$("$LOAMD" image status "$IMAGE" --socket "$SOCKET" 2>/dev/null); then
+  # A persisted image view survives a loamd restart, but the newly spawned
+  # runtime starts unattached. `image status` still succeeds and reports
+  # runtime.ok=false, so existence alone is not proof the image can serve.
+  if printf '%s' "$status" | python3 -c 'import json,sys; data=json.load(sys.stdin); sys.exit(0 if data.get("data",{}).get("runtime",{}).get("ok") is True else 1)' 2>/dev/null; then
+    echo "image $IMAGE already attached"
+    exit 0
+  fi
+  echo "image $IMAGE exists but runtime is not attached; recycling" >&2
+  "$LOAMD" image stop "$IMAGE" --socket "$SOCKET" >/dev/null 2>&1 || true
 fi
 "$LOAMD" image start "$SPORE" --id "$IMAGE" --socket "$SOCKET"
