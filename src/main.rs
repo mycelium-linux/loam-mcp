@@ -1,6 +1,7 @@
 mod config;
 mod directors;
 mod index;
+mod load;
 mod loam;
 mod peers;
 mod spores;
@@ -4463,13 +4464,34 @@ async fn health(State(app): State<Shared>) -> Response {
     let installed_tools = installed.tools.len();
     let external_meta = app.external_catalog.meta_now().await;
     let directors_meta = app.director_cache.lanes_meta().await;
+    // Load truth for origin selection (2026-12-26 flapping RCE): `ok`/`ready`
+    // stay process/stateful readiness so OAuth pinning and existing probes
+    // keep working during rollout; saturation is reported as `load.shed`
+    // + weight, which the :18005 gate uses to order read-only /mcp origins
+    // least-loaded first. No control permits left also sheds: new control
+    // work would only earn an instant -32011 busy here.
+    let mut signal = load::sample();
+    if app.control_sem.available_permits() == 0 {
+        signal.shed = true;
+    }
+    let capable = load::directors_capable(
+        app.cfg.native == NativeMode::Directors,
+        app.cfg.loam_image_enabled,
+    );
+    let catalog_names = extra_tool_entries()
+        .iter()
+        .map(|(name, _, _)| *name)
+        .collect::<Vec<_>>();
     json_response(
         StatusCode::OK,
         json!({
             "ok": true,
             "ready": true,
+            "stateful_ready": true,
             "service": "loam-mcp-gateway",
-            "protocol": "2024-11-05",
+            "protocol": load::PROTOCOL,
+            "compat": load::compat_json(&catalog_names),
+            "load": signal.to_json(capable, directors_meta.age_ms),
             "native": match app.cfg.native {
                 NativeMode::None => "none",
                 NativeMode::Directors => "directors",
