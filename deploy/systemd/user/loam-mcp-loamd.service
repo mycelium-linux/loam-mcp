@@ -1,0 +1,24 @@
+[Unit]
+Description=Loam supervisor hosting the persistent Theseus Director image
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=%h
+Environment=LOAM_IMAGE_WORKSPACE=%h/.local/share/theseus/vfs
+Environment=LOAM_IMAGE_RECORDS=%h/.local/share/theseus/records
+Environment=LOAM_IMAGE_BOOK=soil
+Environment=THESEUS_ROOT=%h/src/theseus-repl
+Environment=THESEUS_IMAGE_SOIL_LANG=%h/.local/share/soil/bin/soil-lang
+Environment=THESEUS_IMAGE_INFERENCE_CONFIG=%h/.config/theseus/inference.toml
+Environment=THESEUS_IMAGE_INFERENCE_PROFILE=opencode-go
+Environment=LOAM_IMAGE_WIT_SOIL=%h/work/mcp-gateway-loam-1214/gateway/runtime/wit-projection.soil
+ExecStart=%h/.local/bin/loamd-gateway serve --socket %h/.local/share/loam/loamd.sock --root %h/.local/share/fungos/commands --image-runtime %h/work/mcp-gateway-loam-1214/gateway/target/release/mcp-image-runtime --no-publish-leases --log-dir %h/.local/state/loam/logs
+ExecStartPost=%h/work/mcp-gateway-loam-1214/gateway/scripts/ensure-theseus-image.sh
+Restart=always
+RestartSec=1
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
