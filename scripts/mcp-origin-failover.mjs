@@ -5,12 +5,16 @@
  * This is not a new control plane. It forwards the existing MCP/OAuth HTTP
  * contract to an origin chosen from gateway `/health` truth:
  *   - OAuth state endpoints are pinned to the primary, always;
- *   - read-class `/mcp` (directors_list/get/inspect, tools/list, ping,
- *     plus session-establish initialize / notifications/initialized) goes
+ *   - read-class `/mcp` (directors_list/get/inspect, auth_whoami,
+ *     tools/list, ping, plus session-establish initialize /
+ *     notifications/initialized) goes
  *     to the least-loaded capable origin by health `load.v1` weight
  *     (shed last), with bounded per-attempt timeout and retry to the next
  *     origin only on transport failure, HTTP 429/502/503/504, or JSON-RPC
- *     -32011/-32012 (busy/deadline) — reads and session-establish are
+ *     -32011/-32012 (busy/deadline) / -32002 (dependency_unavailable,
+ *     e.g. fpl-auth vouch down — 2026-12-26 flap; the gateway emits it
+ *     as HTTP 503 today, which already retries, this covers a 200-body
+ *     wrapping) — reads and session-establish are
  *     replay-safe (2026-12-26 soak: init on primary + tool call on pris
  *     split worked all soak; pinning init to a restarting primary was
  *     the one 503, seq97 notifications/initialized primary_unavailable);
@@ -50,7 +54,11 @@ const READ_TIMEOUT_MS = Number(process.env.MCP_FAILOVER_READ_TIMEOUT_MS || 10000
 const PRIMARY_BIAS = Number(process.env.MCP_FAILOVER_PRIMARY_BIAS || 50);
 const REQUIRED_PROTOCOL = process.env.MCP_FAILOVER_REQUIRED_PROTOCOL || "2024-11-05";
 const OAUTH_STATE_PATHS = new Set(["/authorize", "/oauth/callback", "/consent", "/token", "/register", "/revoke"]);
-const READ_ONLY_TOOLS = new Set(["directors_list", "directors_get", "directors_inspect"]);
+// auth_whoami is a pure identity read (gateway classifies it
+// identity/whoami/read); it was single-attempt on primary during the
+// 2026-12-26 vouch flap, so a dead vouch path there failed whoami
+// even when another origin could serve it.
+const READ_ONLY_TOOLS = new Set(["directors_list", "directors_get", "directors_inspect", "auth_whoami"]);
 // Read-class = routable + retryable: true reads plus session-establish.
 // initialize/notifications/initialized carry no tool effect and no OAuth
 // state; a retry after transport/503/busy just establishes the session on
@@ -58,7 +66,7 @@ const READ_ONLY_TOOLS = new Set(["directors_list", "directors_get", "directors_i
 // Every other notification/method stays effectful-class below.
 const ROUTABLE_METHODS = new Set(["tools/list", "ping", "initialize", "notifications/initialized"]);
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
-const RETRYABLE_RPC = new Set([-32011, -32012]);
+const RETRYABLE_RPC = new Set([-32011, -32012, -32002]); // busy/deadline/dependency_unavailable
 
 function parseOrigin(value, name) {
   if (!value) return null;
@@ -99,6 +107,9 @@ export const isReadOnlyMcp = isRoutableMcp;
 /** Retryable read failure: busy/deadline/dependency, never auth or
  * validation outcomes (deterministic on every origin). */
 export function isRetryableRead(status, body) {
+  // Auth negatives are deterministic on every origin: never retry,
+  // even if the body carries a retryable-looking RPC code.
+  if (status === 401 || status === 403) return false;
   if (RETRYABLE_STATUS.has(status)) return true;
   if (status !== 200) return false;
   try {

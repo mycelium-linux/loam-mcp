@@ -38,7 +38,7 @@ test("standby env parsing: named, legacy, duplicates rejected", () => {
 
 test("read-class classification is a closed list (reads + session-establish)", () => {
   const body = (value) => Buffer.from(JSON.stringify(value));
-  for (const name of ["directors_list", "directors_get", "directors_inspect"]) {
+  for (const name of ["directors_list", "directors_get", "directors_inspect", "auth_whoami"]) {
     assert.equal(gate.isRoutableMcp(body({ method: "tools/call", params: { name } })), true, name);
   }
   assert.equal(gate.isRoutableMcp(body({ method: "tools/list" })), true);
@@ -89,6 +89,29 @@ test("retryable read failures: busy/deadline only", () => {
   assert.equal(gate.isRetryableRead(401, rpc(-32011)), false);
   assert.equal(gate.isRetryableRead(200, rpc(-32003)), false);
   assert.equal(gate.isRetryableRead(200, Buffer.from('{"result":{}}')), false);
+});
+
+test("vouch dependency_unavailable (-32002) retryable; auth_whoami routable; 401/403 never", () => {
+  const rpc = (code) => Buffer.from(JSON.stringify({ error: { code } }));
+  const body = (value) => Buffer.from(JSON.stringify(value));
+  // 2026-12-26 vouch flap: gateway emits HTTP 503 + -32002 (already
+  // retryable via status); a 200-body -32002 must retry too.
+  assert.equal(gate.isRetryableRead(503, rpc(-32002)), true);
+  assert.equal(gate.isRetryableRead(200, rpc(-32002)), true);
+  // Auth negatives never retry, whatever the body claims.
+  assert.equal(gate.isRetryableRead(401, rpc(-32002)), false);
+  assert.equal(gate.isRetryableRead(403, rpc(-32002)), false);
+  assert.equal(gate.isRetryableRead(401, rpc(-32011)), false);
+  // auth_whoami is read-class; writes stay effectful.
+  assert.equal(gate.isRoutableMcp(body({ method: "tools/call", params: { name: "auth_whoami" } })), true);
+  for (const name of ["directors_send", "tasks_create", "vfs_write", "auth_revoke"]) {
+    assert.equal(gate.isRoutableMcp(body({ method: "tools/call", params: { name } })), false, name);
+  }
+  // whoami routes least-loaded like other reads; OAuth still pinned.
+  const route = (payload, entries = liveEntries()) =>
+    names(gate.routesFor("/mcp", gate.isRoutableMcp(body(payload)), entries));
+  assert.deepEqual(route({ method: "tools/call", params: { name: "auth_whoami" } }), ["pris", "batty", "primary"]);
+  assert.deepEqual(names(gate.routesFor("/token", true, liveEntries())), ["primary"]);
 });
 
 test("reads go least-loaded capable, shed primary last", () => {
@@ -168,6 +191,15 @@ function stubOrigin(state) {
         return res.end(JSON.stringify({ error: { code: -32011, message: "busy" } }));
       }
       if (state.mode === "hang") return; // never answers; gate must time out
+      if (state.mode === "vouch503" || state.mode === "vouch200" || state.mode === "unauth401") {
+        // fpl-auth vouch failure shapes (2026-12-26): 503/-32002 as the
+        // gateway emits it, 200-body -32002, and 401 carrying -32002.
+        const status = state.mode === "vouch503" ? 503 : state.mode === "unauth401" ? 401 : 200;
+        res.writeHead(status, { "content-type": "application/json" });
+        return res.end(JSON.stringify({
+          error: { code: -32002, message: "fpl-auth vouch is unavailable", data: { kind: "dependency_unavailable" } },
+        }));
+      }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ origin: state.name, path: req.url }));
     });
@@ -256,4 +288,106 @@ test("integration: load-ordered reads, pinned writes/OAuth, retry on busy+hang",
   const oauth = await post("/token", { grant_type: "x" });
   assert.equal(oauth.origin, "primary", "OAuth stays pinned even when primary busy");
   states.primary.mode = "ok";
+});
+
+test("integration: vouch -32002 failover, whoami routable, write/OAuth single-attempt, all-503 bounded", async (t) => {
+  const states = {
+    primary: { name: "primary", weight: 0, shed: true, capable: true, mode: "ok", hits: [] },
+    pris: { name: "pris", weight: 768, shed: false, capable: true, mode: "ok", hits: [] },
+    batty: { name: "batty", weight: 360, shed: false, capable: true, mode: "ok", hits: [] },
+  };
+  const servers = {};
+  for (const [name, state] of Object.entries(states)) servers[name] = await stubOrigin(state);
+  const url = (name) => `http://127.0.0.1:${servers[name].address().port}`;
+  const gatePort = 18906;
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./mcp-origin-failover.mjs", import.meta.url))], {
+    env: {
+      ...process.env,
+      MCP_FAILOVER_PORT: String(gatePort),
+      MCP_FAILOVER_PRIMARY: url("primary"),
+      MCP_FAILOVER_STANDBYS: `pris=${url("pris")},batty=${url("batty")}`,
+      MCP_FAILOVER_READ_TIMEOUT_MS: "2000",
+      MCP_FAILOVER_HEALTH_INTERVAL_MS: "200",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => { child.kill(); for (const server of Object.values(servers)) server.close(); });
+  const base = `http://127.0.0.1:${gatePort}`;
+  for (let i = 0; i < 50; i++) {
+    try { if ((await fetch(`${base}/health`)).ok) break; } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  const post = async (path, payload) => {
+    const started = Date.now();
+    const response = await fetch(`${base}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return {
+      status: response.status,
+      origin: response.headers.get("x-fpl-mcp-failover"),
+      body: await response.json(),
+      ms: Date.now() - started,
+    };
+  };
+  const whoami = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "auth_whoami", arguments: {} } };
+  const initialize = { jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2024-11-05" } };
+  const resetHits = () => { for (const state of Object.values(states)) state.hits = []; };
+  const hitCounts = () => Object.fromEntries(Object.entries(states).map(([n, s]) => [n, s.hits.length]));
+
+  // whoami is routable now: least-loaded pris, not pinned primary.
+  resetHits();
+  assert.equal((await post("/mcp", whoami)).origin, "pris");
+
+  // pris vouch down as 200-body -32002: initialize fails over to batty.
+  states.pris.mode = "vouch200";
+  resetHits();
+  const initRetried = await post("/mcp", initialize);
+  assert.equal(initRetried.status, 200);
+  assert.equal(initRetried.origin, "batty", "200/-32002 initialize retries next origin");
+  assert.deepEqual(hitCounts(), { primary: 0, pris: 1, batty: 1 });
+
+  // pris vouch down as 503/-32002 (live gateway shape): whoami and
+  // tools/list fail over to batty.
+  states.pris.mode = "vouch503";
+  resetHits();
+  const whoamiRetried = await post("/mcp", whoami);
+  assert.equal(whoamiRetried.origin, "batty", "503/-32002 auth_whoami retries next origin");
+  assert.equal((await post("/mcp", { method: "tools/list" })).origin, "batty");
+
+  // 401 (even carrying -32002) never retries.
+  states.pris.mode = "unauth401";
+  resetHits();
+  const unauth = await post("/mcp", whoami);
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.origin, "pris");
+  assert.deepEqual(hitCounts(), { primary: 0, pris: 1, batty: 0 }, "401 hits exactly one origin");
+  states.pris.mode = "ok";
+
+  // Write returning 503/-32002 on primary: single attempt, no replay.
+  states.primary.mode = "vouch503";
+  resetHits();
+  const write = await post("/mcp", { method: "tools/call", params: { name: "directors_send" } });
+  assert.equal(write.status, 503);
+  assert.equal(write.origin, "primary");
+  assert.deepEqual(hitCounts(), { primary: 1, pris: 0, batty: 0 }, "write never replayed");
+
+  // OAuth /token 503: primary only, pinned.
+  resetHits();
+  const oauth = await post("/token", { grant_type: "x" });
+  assert.equal(oauth.status, 503);
+  assert.equal(oauth.origin, "primary");
+  assert.deepEqual(hitCounts(), { primary: 1, pris: 0, batty: 0 }, "OAuth pinned primary");
+
+  // All origins vouch-503: client gets the last response, attempts
+  // bounded at one per origin (3), no loop, fast.
+  states.pris.mode = "vouch503";
+  states.batty.mode = "vouch503";
+  resetHits();
+  const allDown = await post("/mcp", whoami);
+  assert.equal(allDown.status, 503);
+  assert.equal(allDown.body.error.code, -32002);
+  assert.deepEqual(hitCounts(), { primary: 1, pris: 1, batty: 1 }, "bounded: exactly 3 attempts");
+  assert.ok(allDown.ms < 5000, `all-503 bounded in time (${allDown.ms}ms)`);
 });

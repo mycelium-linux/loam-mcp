@@ -26,7 +26,19 @@ pub struct Config {
     pub upstream_timeout: Duration,
     pub eval_timeout: Duration,
     pub director_cache: Duration,
+    /// Fresh vouch-cache TTL (`LOAM_GATEWAY_AUTH_CACHE_MS`, default
+    /// 30s, clamped 0..=300s; 0 disables the vouch cache).
     pub auth_cache: Duration,
+    /// Stale-if-error bound for cached vouches
+    /// (`LOAM_GATEWAY_AUTH_CACHE_STALE_MS`, default 300s, hard cap
+    /// 300s). Only dependency-unavailable failures serve stale.
+    pub auth_cache_stale: Duration,
+    /// Per-attempt fpl-auth vouch timeout
+    /// (`LOAM_GATEWAY_VOUCH_TIMEOUT_MS`, default 3000, clamped
+    /// 500..=8000). Healthy vouch is <10ms pris/batty and was up to
+    /// 1.36s from saturated agora (2026-12-26 21:04); 3s keeps two
+    /// gate attempts at ~6s instead of the old 2x8s.
+    pub vouch_timeout: Duration,
     pub native: NativeMode,
     pub principals_json: String,
     pub wit_dir: String,
@@ -172,12 +184,14 @@ impl Config {
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(500),
             ),
-            auth_cache: Duration::from_millis(
-                env::var("LOAM_GATEWAY_AUTH_CACHE_MS")
-                    .ok()
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(30_000),
+            auth_cache: duration_ms_env("LOAM_GATEWAY_AUTH_CACHE_MS", 30_000, 0, 300_000),
+            auth_cache_stale: duration_ms_env(
+                "LOAM_GATEWAY_AUTH_CACHE_STALE_MS",
+                300_000,
+                0,
+                300_000,
             ),
+            vouch_timeout: duration_ms_env("LOAM_GATEWAY_VOUCH_TIMEOUT_MS", 3_000, 500, 8_000),
             native,
             principals_json: env::var("MYCELIUM_MCP_PRINCIPALS").unwrap_or_default(),
             wit_dir: env::var("LOAM_GATEWAY_WIT_DIR").unwrap_or_else(|_| {
@@ -271,6 +285,20 @@ impl Config {
                 .unwrap_or_else(|| "http://127.0.0.1:8800".to_string()),
         }
     }
+}
+
+/// Millisecond env var as a clamped Duration. Unparsable/absent
+/// values fall back to the default rather than failing startup.
+fn duration_ms_env(name: &str, default_ms: u64, min_ms: u64, max_ms: u64) -> Duration {
+    clamp_duration_ms(env::var(name).ok().as_deref(), default_ms, min_ms, max_ms)
+}
+
+fn clamp_duration_ms(raw: Option<&str>, default_ms: u64, min_ms: u64, max_ms: u64) -> Duration {
+    let ms = raw
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(default_ms)
+        .clamp(min_ms, max_ms);
+    Duration::from_millis(ms)
 }
 
 fn env_list(name: &str) -> Vec<String> {
@@ -579,6 +607,23 @@ mod tests {
             provider.bearer_token_file.as_deref(),
             Some("/tmp/beeper.token")
         );
+    }
+
+    #[test]
+    fn auth_cache_and_vouch_timeout_env_clamping() {
+        // AUTH_CACHE_MS: default 30s, 0 disables, hard cap 5min.
+        assert_eq!(clamp_duration_ms(None, 30_000, 0, 300_000), Duration::from_secs(30));
+        assert_eq!(clamp_duration_ms(Some("30000"), 30_000, 0, 300_000), Duration::from_secs(30));
+        assert_eq!(clamp_duration_ms(Some("0"), 30_000, 0, 300_000), Duration::ZERO);
+        assert_eq!(
+            clamp_duration_ms(Some("99999999"), 30_000, 0, 300_000),
+            Duration::from_secs(300)
+        );
+        assert_eq!(clamp_duration_ms(Some("junk"), 30_000, 0, 300_000), Duration::from_secs(30));
+        // Vouch timeout: default 3s, clamped 500ms..=8s.
+        assert_eq!(clamp_duration_ms(None, 3_000, 500, 8_000), Duration::from_secs(3));
+        assert_eq!(clamp_duration_ms(Some("1"), 3_000, 500, 8_000), Duration::from_millis(500));
+        assert_eq!(clamp_duration_ms(Some("60000"), 3_000, 500, 8_000), Duration::from_secs(8));
     }
 
     #[test]
