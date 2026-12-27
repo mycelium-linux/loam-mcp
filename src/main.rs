@@ -1670,8 +1670,8 @@ fn extra_tool_entries() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "directors_send",
-            "Run one scoped native Theseus Director message in the resolved Director identity and persist a hashed completion receipt. Native Theseus only; no Pi/ACP fallback and no generic agent prompt.",
-            json!({"type":"object","additionalProperties":false,"properties":{"director_id":{"type":"string"},"message":{"type":"string"},"request_id":{"type":"string"}},"required":["director_id","message"]}),
+            "Run one scoped native Theseus Director message in the resolved Director identity and persist a hashed completion receipt. Native Theseus only; no Pi/ACP fallback and no generic agent prompt. async:true returns a correlation receipt {correlation_id, director_id, accepted_at, wake_board_cid} immediately, dedupes by persisted request_id, and lands the verbatim reply or typed error as a board_reply (client_nonce <correlation_id>:result) plus a principal-inbox pointer on completion; reply bodies persisted in full. Async also requires mcp:tasks:write.",
+            json!({"type":"object","additionalProperties":false,"properties":{"director_id":{"type":"string"},"message":{"type":"string"},"request_id":{"type":"string"},"async":{"type":"boolean"},"correlation_id":{"type":"string"},"board_project":{"type":"string"},"board_desktop":{"type":"string"}},"required":["director_id","message"]}),
         ),
         (
             "directors_pause",
