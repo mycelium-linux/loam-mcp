@@ -7,6 +7,7 @@ mod peers;
 mod spores;
 mod store;
 mod swr;
+mod vouch_cache;
 mod wit;
 
 use std::collections::hash_map::DefaultHasher;
@@ -47,6 +48,9 @@ struct Metrics {
     busy: AtomicU64,
     upstream_errors: AtomicU64,
     auth_checks: AtomicU64,
+    auth_cache_hits: AtomicU64,
+    auth_cache_stale: AtomicU64,
+    auth_vouch_failures: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -82,7 +86,7 @@ struct App {
     control_sem: Arc<Semaphore>,
     data_sem: Arc<Semaphore>,
     data_permits: usize,
-    auth_cache: Arc<Mutex<HashMap<u64, AuthEntry>>>,
+    auth_cache: vouch_cache::VouchCache,
     metrics: Arc<Metrics>,
     wit: Option<Arc<wit::WitCatalog>>,
     wit_families: std::collections::BTreeSet<String>,
@@ -170,7 +174,7 @@ async fn main() -> anyhow::Result<()> {
         control_sem: Arc::new(Semaphore::new(cfg.max_concurrency)),
         data_sem: Arc::new(Semaphore::new(data_permits)),
         data_permits,
-        auth_cache: Arc::new(Mutex::new(HashMap::new())),
+        auth_cache: vouch_cache::VouchCache::new(),
         metrics: Arc::new(Metrics::default()),
         http,
         upstreams,
@@ -1115,25 +1119,80 @@ fn scope_list(value: Option<&Value>, only_mcp: bool) -> Vec<String> {
         .unwrap_or_default()
 }
 
-async fn vouch_bearer(app: &Shared, token: &str, scope: &str) -> Result<Value, StatusCode> {
+/// One uncached vouch attempt against fpl-auth. Transport errors,
+/// timeouts, 429/5xx and invalid JSON are dependency-unavailable
+/// (stale-if-error eligible); 401/403/other 4xx are deterministic
+/// negatives for this token/scope and are never cached or staled.
+async fn fetch_vouch(
+    app: &Shared,
+    token: &str,
+    scope: &str,
+) -> Result<Value, vouch_cache::VouchFailure> {
     let response = app
         .http
         .get(fpl_auth_vouch_url())
         .query(&[("scope", scope)])
         .bearer_auth(token)
-        .timeout(Duration::from_secs(8))
+        .timeout(app.cfg.vouch_timeout)
         .send()
         .await
         .map_err(|error| {
-            warn!(%error, scope, "fpl-auth vouch request failed");
-            StatusCode::SERVICE_UNAVAILABLE
+            // Never log the token; reqwest errors carry the URL only.
+            warn!(%error, scope, timeout_ms = app.cfg.vouch_timeout.as_millis() as u64, "fpl-auth vouch request failed");
+            vouch_cache::VouchFailure::dependency(503)
         })?;
     if !response.status().is_success() {
-        return Err(response.status());
+        return Err(vouch_cache::VouchFailure::from_status(
+            response.status().as_u16(),
+        ));
     }
     response.json::<Value>().await.map_err(|error| {
         warn!(%error, scope, "fpl-auth vouch returned invalid JSON");
-        StatusCode::SERVICE_UNAVAILABLE
+        vouch_cache::VouchFailure::dependency(503)
+    })
+}
+
+/// Vouch with the positive-result cache (see vouch_cache.rs):
+/// fresh hits for `LOAM_GATEWAY_AUTH_CACHE_MS`, singleflight per
+/// token+scope, bounded stale-if-error on dependency outage only.
+async fn vouch_bearer(app: &Shared, token: &str, scope: &str) -> Result<Value, StatusCode> {
+    app.metrics.auth_checks.fetch_add(1, Ordering::Relaxed);
+    let outcome = app
+        .auth_cache
+        .get_or_fetch(
+            token,
+            scope,
+            app.cfg.auth_cache,
+            app.cfg.auth_cache_stale,
+            || fetch_vouch(app, token, scope),
+        )
+        .await;
+    match outcome.source {
+        vouch_cache::VouchSource::Fresh => {
+            app.metrics.auth_cache_hits.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(
+                scope,
+                age_ms = outcome.age.map(|age| age.as_millis() as u64),
+                "fpl-auth vouch cache hit"
+            );
+        }
+        vouch_cache::VouchSource::Stale => {
+            app.metrics.auth_cache_stale.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                scope,
+                age_ms = outcome.age.map(|age| age.as_millis() as u64),
+                "fpl-auth vouch unavailable; serving bounded stale cache entry"
+            );
+        }
+        vouch_cache::VouchSource::Fetched | vouch_cache::VouchSource::Shared => {}
+    }
+    outcome.result.map_err(|failure| {
+        if failure.dependency_unavailable {
+            app.metrics
+                .auth_vouch_failures
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        StatusCode::from_u16(failure.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
     })
 }
 
@@ -4526,6 +4585,10 @@ async fn health(State(app): State<Shared>) -> Response {
                 "native_director": app.metrics.native_director.load(Ordering::Relaxed),
                 "busy": app.metrics.busy.load(Ordering::Relaxed),
                 "upstream_errors": app.metrics.upstream_errors.load(Ordering::Relaxed),
+                "auth_checks": app.metrics.auth_checks.load(Ordering::Relaxed),
+                "auth_cache_hits": app.metrics.auth_cache_hits.load(Ordering::Relaxed),
+                "auth_cache_stale": app.metrics.auth_cache_stale.load(Ordering::Relaxed),
+                "auth_vouch_failures": app.metrics.auth_vouch_failures.load(Ordering::Relaxed),
             }
         }),
     )
@@ -4540,13 +4603,25 @@ async fn metrics(State(app): State<Shared>) -> Response {
          loam_mcp_gateway_native_director_total {}\n\
          loam_mcp_gateway_busy_total {}\n\
          loam_mcp_gateway_upstream_errors_total {}\n\
-         loam_mcp_gateway_auth_checks_total {}\n",
+         loam_mcp_gateway_auth_checks_total {}\n\
+         # HELP loam_mcp_gateway_auth_cache_hits_total Vouch cache fresh hits\n\
+         # TYPE loam_mcp_gateway_auth_cache_hits_total counter\n\
+         loam_mcp_gateway_auth_cache_hits_total {}\n\
+         # HELP loam_mcp_gateway_auth_cache_stale_total Vouch stale-if-error serves\n\
+         # TYPE loam_mcp_gateway_auth_cache_stale_total counter\n\
+         loam_mcp_gateway_auth_cache_stale_total {}\n\
+         # HELP loam_mcp_gateway_auth_vouch_failures_total Vouch dependency-unavailable failures\n\
+         # TYPE loam_mcp_gateway_auth_vouch_failures_total counter\n\
+         loam_mcp_gateway_auth_vouch_failures_total {}\n",
         app.metrics.requests.load(Ordering::Relaxed),
         app.metrics.errors.load(Ordering::Relaxed),
         app.metrics.native_director.load(Ordering::Relaxed),
         app.metrics.busy.load(Ordering::Relaxed),
         app.metrics.upstream_errors.load(Ordering::Relaxed),
         app.metrics.auth_checks.load(Ordering::Relaxed),
+        app.metrics.auth_cache_hits.load(Ordering::Relaxed),
+        app.metrics.auth_cache_stale.load(Ordering::Relaxed),
+        app.metrics.auth_vouch_failures.load(Ordering::Relaxed),
     );
     let mut response = Response::new(axum::body::Body::from(body));
     response.headers_mut().insert(
