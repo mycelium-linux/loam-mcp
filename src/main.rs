@@ -208,6 +208,15 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    for key in service_keys_from_env() {
+        info!(
+            principal = %key.principal,
+            tools = %key.tools.join(","),
+            desktops = %key.desktops.join(","),
+            scopes = %key.scopes.join(" "),
+            "narrow service key authentication enabled"
+        );
+    }
     if std::env::var("MYCELIUM_MCP_LOCAL_TOKEN")
         .map(|value| !value.trim().is_empty())
         .unwrap_or(false)
@@ -293,10 +302,12 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
         "mcp:read"
     };
     let incoming_headers = headers.clone();
-    let mut headers = match authenticate_bearer(&app, &headers, &request_id, required_scope).await {
-        Ok(headers) => headers,
-        Err(response) => return response,
-    };
+    let auth_tool = if method == "tools/call" { tool } else { None };
+    let mut headers =
+        match authenticate_bearer(&app, &headers, &request_id, required_scope, auth_tool).await {
+            Ok(headers) => headers,
+            Err(response) => return response,
+        };
     // Preserve the caller's bearer and internal federation markers for later
     // peer forwarding; local handlers keep using the synthesized identity headers.
     if let Some(value) = incoming_headers.get("authorization") {
@@ -467,7 +478,11 @@ async fn native_index(
         .map(str::to_owned)
         .collect::<Vec<_>>();
     // SQLite reads are blocking; keep them off the async workers.
-    let principals_json = app.cfg.principals_json.clone();
+    let principals_json = if is_service_principal(headers) {
+        service_principals_json(&app.cfg.principals_json, &auth.principal, &selected_desktops)
+    } else {
+        app.cfg.principals_json.clone()
+    };
     let principal = auth.principal.clone();
     let tool = name.to_string();
     let result = tokio::task::spawn_blocking(move || {
@@ -918,8 +933,24 @@ fn local_tool_visible(headers: &HeaderMap, tool: &str) -> bool {
     !header_str(headers, "x-mycelium-principal")
         .trim()
         .is_empty()
+        && service_tool_allows(headers, tool)
         && header_scopes_allow(headers, required_scope_for_tool(tool))
         && header_consent_allows(headers, tool)
+}
+
+/// True when these headers were synthesized by `service_key_auth`. The
+/// marker header is only ever set there: incoming caller headers are not
+/// preserved into the synthesized identity map (see `mcp`), and peer
+/// forwarding does not forward it, so it cannot be spoofed by a caller.
+fn is_service_principal(headers: &HeaderMap) -> bool {
+    !header_str(headers, "x-mycelium-service-tools").trim().is_empty()
+}
+
+/// Tool allowlist for narrow service keys. Non-service principals (OAuth,
+/// broad local key) are unaffected here; their scope/consent checks apply.
+fn service_tool_allows(headers: &HeaderMap, tool: &str) -> bool {
+    let allowed = header_str(headers, "x-mycelium-service-tools").trim();
+    allowed.is_empty() || allowed.split_whitespace().any(|name| name == tool)
 }
 
 fn fpl_auth_vouch_url() -> String {
@@ -1265,6 +1296,208 @@ fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
     diff == 0
 }
 
+/// One narrow service-principal key from `MYCELIUM_MCP_SERVICE_KEYS`
+/// (JSON array, single-quoted in the env file like MYCELIUM_MCP_PRINCIPALS).
+/// Each entry names the env var holding its token (`token_env`, so the
+/// secret itself stays a plain 600-env value a consumer can read without
+/// parsing JSON) plus the exact principal, scopes, tool allowlist, and
+/// desktop allowlist the key is bound to. Example (office finder):
+/// `[{"principal":"finder@fpl.dev","token_env":"MYCELIUM_MCP_FINDER_TOKEN",
+/// "subject":"service:office-finder","client":"office-finder","tenant":"fpl",
+/// "scopes":["mcp:read"],"tools":["index_search","index_state"],
+/// "desktops":["personal","fpl","mycelium"]}]`
+#[derive(Debug, Clone)]
+struct ServiceKey {
+    principal: String,
+    token: String,
+    subject: String,
+    client: String,
+    tenant: String,
+    issuer: String,
+    scopes: Vec<String>,
+    tools: Vec<String>,
+    desktops: Vec<String>,
+}
+
+fn service_string_list(entry: &Value, field: &str) -> Option<Vec<String>> {
+    let items = entry.get(field)?.as_array()?;
+    let values: Vec<String> = items
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    // Fail closed: empty lists and wildcards are never a narrow key.
+    if values.is_empty() || values.len() != items.len() || values.iter().any(|v| v == "*") {
+        return None;
+    }
+    Some(values)
+}
+
+/// Parse and validate service keys. Invalid entries are dropped, never
+/// widened: a token whose entry is invalid simply does not authenticate
+/// as a service key (and then fails vouch like any unknown bearer).
+fn parse_service_keys(
+    raw: &str,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Vec<ServiceKey> {
+    let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for entry in &entries {
+        let text = |field: &str| {
+            entry
+                .get(field)
+                .and_then(Value::as_str)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        let (Some(principal), Some(token_env), Some(subject), Some(client)) = (
+            text("principal"),
+            text("token_env"),
+            text("subject"),
+            text("client"),
+        ) else {
+            continue;
+        };
+        if !token_env
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            || token_env.starts_with(|c: char| c.is_ascii_digit())
+        {
+            continue;
+        }
+        let Some(token) = env_lookup(&token_env)
+            .map(|value| value.trim().to_string())
+            .filter(|value| value.len() >= 32)
+        else {
+            continue;
+        };
+        let (Some(scopes), Some(tools), Some(desktops)) = (
+            service_string_list(entry, "scopes"),
+            service_string_list(entry, "tools"),
+            service_string_list(entry, "desktops"),
+        ) else {
+            continue;
+        };
+        keys.push(ServiceKey {
+            principal,
+            token,
+            subject,
+            client,
+            tenant: text("tenant").unwrap_or_else(|| "fpl".to_string()),
+            issuer: text("issuer").unwrap_or_else(|| "https://sso.fpl.dev".to_string()),
+            scopes,
+            tools,
+            desktops,
+        });
+    }
+    keys
+}
+
+fn service_keys_from_env() -> Vec<ServiceKey> {
+    match std::env::var("MYCELIUM_MCP_SERVICE_KEYS") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            parse_service_keys(&raw, &|name| std::env::var(name).ok())
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Authenticate a narrow service key. Checked before the broad local key
+/// so a token configured in both places gets the narrower authority.
+/// Tool allowlist is enforced here (choke point) and again in
+/// `authorize_local`; desktop allowlist travels as the selected-desktops
+/// header the index ACL already intersects, plus an in-memory principals
+/// entry in `native_index`.
+fn service_key_auth_with(
+    keys: &[ServiceKey],
+    token: &str,
+    request_id: &Value,
+    required_scope: &str,
+    tool: Option<&str>,
+) -> Option<Result<HeaderMap, Response>> {
+    // Compare against every configured token; no early exit on match.
+    let mut matched: Option<&ServiceKey> = None;
+    for key in keys {
+        if constant_time_token_eq(token, &key.token) && matched.is_none() {
+            matched = Some(key);
+        }
+    }
+    let key = matched?;
+    if let Some(tool) = tool {
+        if !key.tools.iter().any(|name| name == tool) {
+            return Some(Err(auth_http_error(
+                StatusCode::FORBIDDEN,
+                request_id.clone(),
+                -32003,
+                "service principal is not authorized for this tool",
+                "authorization",
+            )));
+        }
+    }
+    if !key
+        .scopes
+        .iter()
+        .any(|scope| scope_satisfies(scope, required_scope))
+    {
+        return Some(Err(auth_http_error(
+            StatusCode::FORBIDDEN,
+            request_id.clone(),
+            -32003,
+            "service key scope does not cover this operation",
+            "authorization",
+        )));
+    }
+    let mut headers = HeaderMap::new();
+    let values = [
+        ("x-mycelium-principal", key.principal.clone()),
+        ("x-mycelium-issuer", key.issuer.clone()),
+        ("x-mycelium-subject", key.subject.clone()),
+        ("x-mycelium-client", key.client.clone()),
+        ("x-mycelium-audience", audience_url()),
+        ("x-mycelium-tenant", key.tenant.clone()),
+        ("x-mycelium-scopes", key.scopes.join(" ")),
+        ("x-mycelium-desktops", key.desktops.join(" ")),
+        ("x-mycelium-service-tools", key.tools.join(" ")),
+    ];
+    for (name, value) in values {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+    Some(Ok(headers))
+}
+
+fn service_key_auth(
+    token: &str,
+    request_id: &Value,
+    required_scope: &str,
+    tool: Option<&str>,
+) -> Option<Result<HeaderMap, Response>> {
+    let keys = service_keys_from_env();
+    if keys.is_empty() {
+        return None;
+    }
+    service_key_auth_with(&keys, token, request_id, required_scope, tool)
+}
+
+/// Principals policy for a service principal's index call: exactly its
+/// key desktop allowlist, overwriting any broader configured entry for
+/// the same principal so a service key can never inherit wider policy.
+fn service_principals_json(base: &str, principal: &str, desktops: &[String]) -> String {
+    let mut policy: Value = serde_json::from_str(base).unwrap_or_else(|_| json!({}));
+    if !policy.is_object() {
+        policy = json!({});
+    }
+    policy[principal] = json!({ "desktops": desktops });
+    policy.to_string()
+}
+
 /// Static local/operator key authentication for trusted first-party clients
 /// such as pi on `mcp.myc`. OAuth remains the public path; a matching key is
 /// synthesized into the same internal identity headers fpl-auth vouch emits.
@@ -1387,6 +1620,7 @@ async fn authenticate_bearer(
     incoming: &HeaderMap,
     request_id: &Value,
     required_scope: &str,
+    tool: Option<&str>,
 ) -> Result<HeaderMap, Response> {
     let header = header_str(incoming, "authorization").trim();
     let token = header
@@ -1403,6 +1637,9 @@ async fn authenticate_bearer(
             "unauthorized",
         ));
     };
+    if let Some(service) = service_key_auth(token, request_id, required_scope, tool) {
+        return service;
+    }
     if let Some(local) = local_key_auth(token, request_id, required_scope) {
         return local;
     }
@@ -1567,6 +1804,13 @@ fn identity_gate(headers: &HeaderMap) -> Option<Response> {
             ),
         ));
     }
+    if is_service_principal(headers) {
+        // Issuer/subject/client/tenant were synthesized from the validated
+        // service-key entry after a constant-time token match; there is no
+        // separate identities binding to check (and adding one to
+        // MYCELIUM_MCP_IDENTITIES must not be required to narrow a key).
+        return None;
+    }
     if let Some(expected) = identities.get(&principal) {
         let exp_issuer = expected.get("issuer").and_then(Value::as_str).unwrap_or("");
         let exp_subject = expected
@@ -1613,6 +1857,18 @@ fn authorize_local(headers: &HeaderMap, tool: &str) -> Result<AuthEntry, Respons
     let principal = header_str(headers, "x-mycelium-principal")
         .trim()
         .to_string();
+    if !service_tool_allows(headers, tool) {
+        return Err(json_response(
+            StatusCode::OK,
+            rpc_error(
+                Value::Null,
+                -32003,
+                "service principal is not authorized for this tool",
+                Some(json!({"tool": tool, "principal": principal})),
+                Some("authorization"),
+            ),
+        ));
+    }
     let scope = required_scope_for_tool(tool);
     if !header_scopes_allow(headers, scope) {
         return Err(json_response(
@@ -2072,10 +2328,8 @@ async fn local_tools_list(app: &Shared, headers: &HeaderMap, request_id: &Value)
                     let Some(name) = tool.get("name").and_then(Value::as_str) else {
                         continue;
                     };
-                    let allowed = catalog
-                        .routes
-                        .get(name)
-                        .is_some_and(|route| {
+                    let allowed = service_tool_allows(headers, name)
+                        && catalog.routes.get(name).is_some_and(|route| {
                             external_principal_allowed(&route.allow_principals, &principal)
                         });
                     if allowed && seen.insert(name.to_string()) {
@@ -2093,6 +2347,9 @@ async fn local_tools_list(app: &Shared, headers: &HeaderMap, request_id: &Value)
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 continue;
             };
+            if !service_tool_allows(headers, name) {
+                continue;
+            }
             if seen.insert(name.to_string()) {
                 tools.push(tool);
             }
@@ -3545,6 +3802,8 @@ fn header_hash(headers: &HeaderMap) -> u64 {
         "x-mycelium-subject",
         "x-mycelium-audience",
         "x-mycelium-client",
+        "x-mycelium-desktops",
+        "x-mycelium-service-tools",
     ] {
         name.hash(&mut hasher);
         if let Some(value) = headers.get(name) {
@@ -4832,6 +5091,111 @@ mod upstream_routing_tests {
             vfs_pullthrough_peers(peers, Some("http://100.80.85.86:18805/")),
             vec!["http://100.74.130.83:18805".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod service_key_tests {
+    use super::*;
+
+    const FINDER_JSON: &str = r#"[{"principal":"finder@fpl.dev","token_env":"MYCELIUM_MCP_FINDER_TOKEN","subject":"service:office-finder","client":"office-finder","tenant":"fpl","scopes":["mcp:read"],"tools":["index_search","index_state"],"desktops":["personal","fpl","mycelium"]}]"#;
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn finder_keys() -> Vec<ServiceKey> {
+        parse_service_keys(FINDER_JSON, &|name| {
+            (name == "MYCELIUM_MCP_FINDER_TOKEN").then(|| TOKEN.to_string())
+        })
+    }
+
+    #[test]
+    fn parses_narrow_finder_key() {
+        let keys = finder_keys();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].principal, "finder@fpl.dev");
+        assert_eq!(keys[0].scopes, vec!["mcp:read"]);
+        assert_eq!(keys[0].tools, vec!["index_search", "index_state"]);
+        assert_eq!(keys[0].desktops, vec!["personal", "fpl", "mycelium"]);
+    }
+
+    #[test]
+    fn invalid_entries_fail_closed() {
+        let lookup = |_: &str| Some(TOKEN.to_string());
+        // Wildcard tool, empty tools, missing subject, bad token_env.
+        for raw in [
+            r#"[{"principal":"a@fpl.dev","token_env":"T","subject":"s","client":"c","scopes":["mcp:read"],"tools":["*"],"desktops":["fpl"]}]"#,
+            r#"[{"principal":"a@fpl.dev","token_env":"T","subject":"s","client":"c","scopes":["mcp:read"],"tools":[],"desktops":["fpl"]}]"#,
+            r#"[{"principal":"a@fpl.dev","token_env":"T","client":"c","scopes":["mcp:read"],"tools":["index_search"],"desktops":["fpl"]}]"#,
+            r#"[{"principal":"a@fpl.dev","token_env":"lower","subject":"s","client":"c","scopes":["mcp:read"],"tools":["index_search"],"desktops":["fpl"]}]"#,
+            "not json",
+            "{}",
+        ] {
+            assert!(parse_service_keys(raw, &lookup).is_empty(), "{raw}");
+        }
+        // Short token and missing token env are dropped too.
+        assert!(parse_service_keys(FINDER_JSON, &|_| Some("short".into())).is_empty());
+        assert!(parse_service_keys(FINDER_JSON, &|_| None).is_empty());
+    }
+
+    #[test]
+    fn auth_allows_only_allowlisted_read_tools() {
+        let keys = finder_keys();
+        let id = json!(1);
+        let ok = service_key_auth_with(&keys, TOKEN, &id, "mcp:read", Some("index_search"))
+            .expect("matched")
+            .expect("authorized");
+        assert_eq!(header_str(&ok, "x-mycelium-principal"), "finder@fpl.dev");
+        assert_eq!(header_str(&ok, "x-mycelium-scopes"), "mcp:read");
+        assert_eq!(
+            header_str(&ok, "x-mycelium-desktops"),
+            "personal fpl mycelium"
+        );
+        assert!(is_service_principal(&ok));
+        // Dispatch/write/tasks/other read tools are all denied, even
+        // read-scoped ones like vfs_read and auth_whoami.
+        for (tool, scope) in [
+            ("directors_send", "mcp:dispatch"),
+            ("vfs_write", "mcp:write"),
+            ("tasks_create", "mcp:tasks:write"),
+            ("vfs_read", "mcp:read"),
+            ("index_fetch", "mcp:read"),
+            ("auth_whoami", "mcp:read"),
+        ] {
+            let denied = service_key_auth_with(&keys, TOKEN, &id, scope, Some(tool))
+                .expect("matched");
+            assert!(denied.is_err(), "{tool} must be denied");
+        }
+        // Scope alone also denies a write operation with no tool name.
+        assert!(service_key_auth_with(&keys, TOKEN, &id, "mcp:write", None)
+            .expect("matched")
+            .is_err());
+        // Unknown token does not match at all (falls through to vouch).
+        assert!(service_key_auth_with(&keys, "wrong-token-wrong-token-wrong-token-00", &id, "mcp:read", Some("index_search")).is_none());
+        // authorize_local re-checks the allowlist (defense in depth).
+        assert!(authorize_local(&ok, "index_state").is_ok());
+        assert!(authorize_local(&ok, "directors_send").is_err());
+        assert!(!local_tool_visible(&ok, "vfs_read"));
+        assert!(local_tool_visible(&ok, "index_search"));
+    }
+
+    #[test]
+    fn service_principals_json_overwrites_broader_entry() {
+        let base = r#"{"finder@fpl.dev":{"desktops":["personal","fpl","mycelium","ohm"],"write":true},"avery@fpl.dev":{"desktops":["*"]}}"#;
+        let out = service_principals_json(
+            base,
+            "finder@fpl.dev",
+            &["personal".into(), "fpl".into(), "mycelium".into()],
+        );
+        let policy: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            policy["finder@fpl.dev"]["desktops"],
+            json!(["personal", "fpl", "mycelium"])
+        );
+        assert!(policy["finder@fpl.dev"].get("write").is_none());
+        assert_eq!(policy["avery@fpl.dev"]["desktops"], json!(["*"]));
+        // Garbage base still yields a usable narrow policy.
+        let out = service_principals_json("junk", "finder@fpl.dev", &["fpl".into()]);
+        let policy: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(policy["finder@fpl.dev"]["desktops"], json!(["fpl"]));
     }
 }
 
