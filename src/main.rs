@@ -4,6 +4,7 @@ mod index;
 mod load;
 mod loam;
 mod peers;
+mod project_acl;
 mod spores;
 mod store;
 mod swr;
@@ -333,6 +334,21 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
         }
     };
 
+    // Per-project ACL pre-check for VFS tools (governed principals).
+    let vfs_args = request
+        .get("params")
+        .and_then(|params| params.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let (vfs_acl_ctx, vfs_acl_deny) = match (method, tool) {
+        ("tools/call", Some(name)) => {
+            vfs_acl_precheck(&app, &headers, &request_id, name, &vfs_args)
+        }
+        _ => (None, None),
+    };
+    if let Some(deny) = vfs_acl_deny {
+        return enrich_error_response(deny, &headers, method, tool, &request_id).await;
+    }
     let response = match method {
         "initialize" => local_initialize(&request_id),
         "notifications/initialized" | "notifications/cancelled" => Response::builder()
@@ -411,6 +427,12 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
     let response = match tool {
         Some(name) if method == "tools/call" && is_vfs_pullthrough_tool(name) => {
             vfs_pull_through(&app, &headers, &request, &request_id, name, &body, response).await
+        }
+        _ => response,
+    };
+    let response = match (&vfs_acl_ctx, tool) {
+        (Some(ctx), Some(name)) if method == "tools/call" => {
+            vfs_acl_postfilter(ctx, &request_id, name, response).await
         }
         _ => response,
     };
@@ -2114,6 +2136,247 @@ async fn local_external_tool_available(app: &Shared, name: &str) -> bool {
         .unwrap_or(false)
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Per-project ACL for VFS tools (2026-12-28 gateway ACL lane, Avery
+// "gateway ACL go"). Governed principals (MYCELIUM_MCP_PROJECT_ACL)
+// are default-deny per (desktop, project); ungoverned principals keep
+// legacy desktop ACL exactly. Pre-check runs before any dispatch
+// route (wit/dynamic/peer/external/upstream); post-filter rewrites
+// search/list/read responses so cid-only and name-search paths cannot
+// widen scope. Invalid ACL config fails closed for VFS tools.
+
+fn is_vfs_acl_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "vfs_list" | "vfs_stat" | "vfs_read" | "vfs_get" | "vfs_search"
+            | "vfs_mkdir" | "vfs_write" | "vfs_upload" | "vfs_upload_begin"
+            | "vfs_upload_chunk" | "vfs_upload_status" | "vfs_upload_finalize"
+            | "vfs_upload_abort" | "vfs_history" | "vfs_diff" | "vfs_restore"
+    )
+}
+
+struct VfsAclCtx {
+    principal: String,
+    entry: Value,
+    desktop: String,
+}
+
+fn acl_deny_response(request_id: &Value, tool: &str, reason: &str, desktop: &str) -> Response {
+    json_response(
+        StatusCode::OK,
+        rpc_error(
+            request_id.clone(),
+            -32003,
+            "project is outside the authorized scope",
+            Some(json!({"tool": tool, "desktop": desktop, "acl_reason": reason})),
+            Some("forbidden_scope"),
+        ),
+    )
+}
+
+/// Returns (ctx, deny): ctx present when governed and pre-check passed
+/// (post-filter still applies); deny present when the call must stop.
+fn vfs_acl_precheck(
+    app: &App,
+    headers: &HeaderMap,
+    request_id: &Value,
+    name: &str,
+    args: &Value,
+) -> (Option<VfsAclCtx>, Option<Response>) {
+    if !is_vfs_acl_tool(name) {
+        return (None, None);
+    }
+    let principal = header_str(headers, "x-mycelium-principal").trim().to_string();
+    let config = match project_acl::load() {
+        project_acl::AclState::Absent => return (None, None),
+        project_acl::AclState::Invalid => {
+            return (None, Some(acl_deny_response(request_id, name, "acl_config_invalid", "")));
+        }
+        project_acl::AclState::Config(config) => config,
+    };
+    let Some(entry) = project_acl::entry_for(&config, &principal).cloned() else {
+        return (None, None); // ungoverned: legacy desktop ACL unchanged
+    };
+    // Resolve desktop: explicit arg, else principal default, else a
+    // single selected desktop. No resolution => fail closed.
+    let desktop = args
+        .get("desktop")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            serde_json::from_str::<Value>(&app.cfg.principals_json)
+                .ok()
+                .and_then(|policy| {
+                    policy.get(&principal)
+                        .and_then(|e| e.get("default_desktop"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+        })
+        .or_else(|| {
+            let selected: Vec<String> = header_str(headers, "x-mycelium-desktops")
+                .split_whitespace().map(str::to_string).collect();
+            if selected.len() == 1 { selected.into_iter().next() } else { None }
+        });
+    let Some(desktop) = desktop else {
+        project_acl::audit("vfs", &principal, "", "", "read", false,
+            "acl-desktop-required", json!({"tool": name}));
+        return (None, Some(acl_deny_response(request_id, name, "acl-desktop-required", "")));
+    };
+    let ctx = VfsAclCtx { principal: principal.clone(), entry, desktop: desktop.clone() };
+    let deny = |reason: &'static str, project: &str, action: &str| {
+        project_acl::audit("vfs", &principal, &desktop, project, action, false,
+            reason, json!({"tool": name}));
+        (None, Some(acl_deny_response(request_id, name, reason, &desktop)))
+    };
+    // Staged-upload continuations carry no path binding at the gateway:
+    // governed principals use single-shot vfs_upload (path-checked).
+    if matches!(name, "vfs_upload_chunk" | "vfs_upload_status"
+        | "vfs_upload_finalize" | "vfs_upload_abort") {
+        return deny("acl-upload-unbound", "", "write");
+    }
+    let action = if matches!(name, "vfs_mkdir" | "vfs_write" | "vfs_upload"
+        | "vfs_upload_begin" | "vfs_restore") { "write" } else { "read" };
+    if project_acl::decide(&ctx.entry, &principal, &desktop, "", action, None).1
+        == "hard-deny-desktop" {
+        return deny("hard-deny-desktop", "", action);
+    }
+    let path = args.get("path").and_then(Value::as_str)
+        .or_else(|| args.get("prefix").and_then(Value::as_str));
+    let Some(path) = path else {
+        // vfs_search (name search) and cid-only vfs_read: dispatch,
+        // then post-filter the response before it reaches the caller.
+        return (Some(ctx), None);
+    };
+    if name == "vfs_list" {
+        let segs = project_acl::path_segments(path).unwrap_or_default();
+        if segs.is_empty()
+            || segs == ["projects".to_string()]
+            || segs.first().map(|s| s == "marbles-board").unwrap_or(false) {
+            return deny("acl-list-enumeration", "", action);
+        }
+    }
+    if project_acl::is_board_post_path(path) {
+        // Content-scoped: read/get dispatch + post-filter parse;
+        // metadata/history/diff/write on board store deny outright
+        // (board_* tools are the scoped surface).
+        if matches!(name, "vfs_read" | "vfs_get") {
+            return (Some(ctx), None);
+        }
+        return deny("acl-board-store", "marbles-board", action);
+    }
+    if project_acl::path_segments(path)
+        .map(|segs| segs.first().map(|s| s == "marbles-board").unwrap_or(false))
+        .unwrap_or(false)
+        && action == "write" {
+        return deny("acl-board-store", "marbles-board", action);
+    }
+    let (allow, reason, project) =
+        project_acl::decide_path(&ctx.entry, &principal, &desktop, path, action);
+    project_acl::audit("vfs", &principal, &desktop, &project, action, allow,
+        reason, json!({"tool": name}));
+    if allow {
+        (Some(ctx), None)
+    } else {
+        (None, Some(acl_deny_response(request_id, name, reason, &desktop)))
+    }
+}
+
+/// Post-filter a governed VFS response: filter search/list entries by
+/// path decide; single-object reads must pass path (and, for board
+/// posts, content) decide or the whole response becomes a deny.
+async fn vfs_acl_postfilter(
+    ctx: &VfsAclCtx,
+    request_id: &Value,
+    name: &str,
+    response: Response,
+) -> Response {
+    let (parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => return acl_deny_response(request_id, name, "acl-postfilter", &ctx.desktop),
+    };
+    let Ok(mut envelope) = serde_json::from_slice::<Value>(&bytes) else {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    if envelope.get("error").is_some() {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+    let Some(structured) = envelope
+        .get_mut("result")
+        .and_then(|r| r.get_mut("structuredContent"))
+    else {
+        return acl_deny_response(request_id, name, "acl-postfilter", &ctx.desktop);
+    };
+    let desktop = structured.get("desktop").and_then(Value::as_str)
+        .unwrap_or(&ctx.desktop).to_string();
+    let path_ok = |path: &str| {
+        !project_acl::is_board_post_path(path)
+            && project_acl::decide_path(&ctx.entry, &ctx.principal, &desktop, path, "read").0
+    };
+    match name {
+        "vfs_search" | "vfs_list" => {
+            let key = if name == "vfs_search" { "matches" } else { "entries" };
+            let (mut allowed, mut denied) = (0usize, 0usize);
+            if let Some(items) = structured.get_mut(key).and_then(Value::as_array_mut) {
+                items.retain(|item| {
+                    let ok = item.get("path").and_then(Value::as_str)
+                        .map(path_ok).unwrap_or(false);
+                    if ok { allowed += 1; } else { denied += 1; }
+                    ok
+                });
+            }
+            if let Some(object) = structured.as_object_mut() {
+                object.insert("acl_filtered".into(), json!(denied));
+                if object.contains_key("total") {
+                    object.insert("total".into(), json!(allowed));
+                }
+            }
+            project_acl::audit("vfs", &ctx.principal, &desktop, "", "read",
+                denied == 0, if denied == 0 { "grant" } else { "filtered" },
+                json!({"tool": name, "allowed": allowed, "denied": denied}));
+        }
+        "vfs_read" | "vfs_get" | "vfs_stat" | "vfs_history" | "vfs_diff" => {
+            let path = structured.get("path").and_then(Value::as_str)
+                .map(str::to_string);
+            let ok = match path.as_deref() {
+                Some(path) if project_acl::is_board_post_path(path) => {
+                    structured.get("text").and_then(Value::as_str)
+                        .map(|text| project_acl::decide_board_post(
+                            &ctx.entry, &ctx.principal, &desktop, text, "read").0)
+                        .unwrap_or(false)
+                }
+                Some(path) => path_ok(path),
+                None => false,
+            };
+            project_acl::audit("vfs", &ctx.principal, &desktop, "", "read", ok,
+                if ok { "grant" } else { "acl-postfilter" }, json!({"tool": name}));
+            if !ok {
+                return acl_deny_response(request_id, name, "acl-postfilter", &desktop);
+            }
+            return Response::from_parts(parts, axum::body::Body::from(bytes));
+        }
+        _ => return Response::from_parts(parts, axum::body::Body::from(bytes)),
+    }
+    // Rewrite both structuredContent and the duplicated content text.
+    let text = serde_json::to_string_pretty(
+        &envelope["result"]["structuredContent"]).unwrap_or_default();
+    if let Some(content) = envelope.get_mut("result")
+        .and_then(|r| r.get_mut("content"))
+        .and_then(Value::as_array_mut)
+    {
+        for item in content.iter_mut() {
+            if item.get("type").and_then(Value::as_str) == Some("text") {
+                item["text"] = json!(text);
+            }
+        }
+    }
+    json_response(StatusCode::OK, envelope)
+}
 
 // ---------------------------------------------------------------------------
 // VFS pull-through on local miss (Avery, 2026-12-22: "it should pull through

@@ -100,6 +100,44 @@ impl IndexError {
 
 type R<T> = Result<T, IndexError>;
 
+/// Per-project ACL context (2026-12-28 gateway ACL lane). entry=None is
+/// ungoverned (Avery/JW legacy desktop ACL, unchanged).
+#[derive(Debug, Clone, Default)]
+pub struct AclCtx {
+    pub principal: String,
+    pub entry: Option<Value>,
+}
+
+impl AclCtx {
+    fn governed(&self) -> bool { self.entry.is_some() }
+    /// Path verdict for governed principals; board posts are
+    /// content-scoped (full post JSON reassembled from chunks).
+    fn path_ok(&self, conn: &Connection, desktop: &str, path: &str) -> bool {
+        let Some(entry) = &self.entry else { return true };
+        if crate::project_acl::is_board_post_path(path) {
+            let mut text = String::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT text FROM chunks WHERE path = ?1 ORDER BY ordinal") {
+                if let Ok(rows) = stmt.query_map(rusqlite::params![path],
+                    |row| row.get::<_, String>(0)) {
+                    for chunk in rows.flatten() { text.push_str(&chunk); }
+                }
+            }
+            return crate::project_acl::decide_board_post(
+                entry, &self.principal, desktop, &text, "read").0;
+        }
+        crate::project_acl::decide_path(entry, &self.principal, desktop, path, "read").0
+    }
+    fn audit(&self, desktop: &str, tool: &str, allowed: usize, denied: usize) {
+        if self.governed() {
+            crate::project_acl::audit("index", &self.principal, desktop, "",
+                "read", denied == 0,
+                if denied == 0 { "grant" } else { "filtered" },
+                json!({"tool": tool, "allowed": allowed, "denied": denied}));
+        }
+    }
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2599,6 +2637,7 @@ fn media_knn_search(
     show: ShowMedia,
     since_ms: Option<i64>,
     caller_vector: &[f64],
+    acl: &AclCtx,
 ) -> R<Value> {
     let model = omni_model(arg_str(args, "model"));
     let cols = table_columns(conn, "media_vectors");
@@ -2666,6 +2705,7 @@ fn media_knn_search(
     let mut hits: Vec<Hit> = Vec::new();
     let mut dim_mismatch = 0usize;
     for (cid, dimension, blob, mv_mt, path, kind, entry_mt, updated, entry_tags) in candidates {
+        if !acl.path_ok(conn, &desktop.id, &path) { continue; }
         let dim = dimension.unwrap_or((blob.len() / 4) as i64);
         let Some(vector) = decode_vector(&blob, dim) else { continue };
         if vector.len() != query_vector.len() {
@@ -2916,7 +2956,7 @@ fn media_vector_row(
     ))
 }
 
-fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
+fn index_search(args: &Value, desktop: &Desktop, acl: &AclCtx) -> R<Value> {
     let q = arg_str(args, "q")
         .or_else(|| arg_str(args, "query"))
         .ok_or_else(|| IndexError::invalid("q is required", json!({})))?;
@@ -2987,7 +3027,9 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
     } else {
         None
     };
-    let pool = ((offset + limit) * 8).clamp(64, 4096);
+    // Governed pools widen: ACL filtering happens before fusion/counts,
+    // denied candidates must not crowd out allowed ones.
+    let pool = if acl.governed() { 4096 } else { ((offset + limit) * 8).clamp(64, 4096) };
     // Text->media KNN branch (media:true / image|audio media_types):
     // bypasses the text Model2Vec space entirely.
     if media_knn_requested(args, &filters) {
@@ -3009,6 +3051,7 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
             show,
             since_ms,
             &query_vector,
+            acl,
         );
     }
     let vectors_total = count(&conn, "SELECT count(*) FROM vectors");
@@ -3104,6 +3147,17 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
                 }
             }
         }
+    }
+
+    // Per-project ACL filter BEFORE ranking/counts/facets (governed only).
+    let (mut acl_allowed, mut acl_denied) = (0usize, 0usize);
+    if acl.governed() {
+        by_chunk.retain(|_, hit| {
+            let ok = acl.path_ok(&conn, &desktop.id, &hit.path);
+            if ok { acl_allowed += 1; } else { acl_denied += 1; }
+            ok
+        });
+        acl.audit(&desktop.id, "index_search", acl_allowed, acl_denied);
     }
 
     // Reciprocal-rank fusion (k=60) over whichever rankings ran, scaled by
@@ -3332,7 +3386,7 @@ fn index_search(args: &Value, desktop: &Desktop) -> R<Value> {
 // ---------------------------------------------------------------------------
 // index_fetch: the only full-text path, hard-capped.
 
-fn index_fetch(args: &Value, desktop: &Desktop) -> R<Value> {
+fn index_fetch(args: &Value, desktop: &Desktop, acl: &AclCtx) -> R<Value> {
     let compact = compact_format(args)?;
     let ids = arg_str_list(args, "ids", 50);
     let spans = args
@@ -3375,6 +3429,11 @@ fn index_fetch(args: &Value, desktop: &Desktop) -> R<Value> {
     }
     for span in spans.iter().take(50) {
         let Some(path) = span.get("path").and_then(Value::as_str) else { continue };
+        if !acl.path_ok(&conn, &desktop.id, path) {
+            // Denied span reads as missing: no existence oracle.
+            missing.push(path.to_string());
+            continue;
+        }
         let start = span.get("start").and_then(Value::as_i64).unwrap_or(0);
         let end = span.get("end").and_then(Value::as_i64).unwrap_or(i64::MAX);
         // Resolve a span to its overlapping chunks in ordinal order.
@@ -3456,6 +3515,11 @@ fn index_fetch(args: &Value, desktop: &Desktop) -> R<Value> {
                     ))
                 }
             };
+        if !acl.path_ok(&conn, &desktop.id, &path) {
+            // Denied fetch reads as missing: no existence oracle.
+            missing.push(chunk_id.clone());
+            continue;
+        }
         // Slice to the requested span when offsets are real; with estimated
         // offsets the whole chunk is returned and labelled, never silently
         // mis-sliced.
@@ -3596,7 +3660,7 @@ fn index_fetch(args: &Value, desktop: &Desktop) -> R<Value> {
 // ---------------------------------------------------------------------------
 // index_chain: sibling chunks / content copies / supersession head.
 
-fn index_chain(args: &Value, desktop: &Desktop) -> R<Value> {
+fn index_chain(args: &Value, desktop: &Desktop, acl: &AclCtx) -> R<Value> {
     let id = arg_str(args, "id")
         .ok_or_else(|| IndexError::invalid("id is required", json!({})))?;
     let kind = arg_str(args, "kind").unwrap_or("chunk");
@@ -3636,6 +3700,14 @@ fn index_chain(args: &Value, desktop: &Desktop) -> R<Value> {
             )
         })?;
     let (path, content_id) = resolved;
+    if !acl.path_ok(&conn, &desktop.id, &path) {
+        // Denied chain reads as not_found: no existence oracle.
+        return Err(IndexError::new(
+            -32004, "not_found",
+            format!("no indexed chunk, path, or content_id {id} on desktop {}", desktop.id),
+            json!({"desktop": desktop.id, "id": id}),
+        ));
+    }
 
     let mut nodes = Vec::new();
     let mut note = Value::Null;
@@ -3683,6 +3755,10 @@ fn index_chain(args: &Value, desktop: &Desktop) -> R<Value> {
                 })
                 .map_err(|e| IndexError::io(format!("chain: {e}"), json!({})))?;
             nodes = rows.flatten().collect();
+            if acl.governed() {
+                nodes.retain(|node| node.get("path").and_then(Value::as_str)
+                    .map(|p| acl.path_ok(&conn, &desktop.id, p)).unwrap_or(false));
+            }
         }
         "supersession" => {
             let head = conn.query_row(
@@ -4013,7 +4089,22 @@ pub fn call(
     principals_json: &str,
     selected_desktops: &[String],
 ) -> Result<Value, IndexError> {
-    if name == "index_state" && arg_str(args, "desktop").is_none() {
+    // Per-project ACL (2026-12-28): invalid config fails closed for
+    // every principal; governed principals get path/content filtering.
+    let acl = match crate::project_acl::load() {
+        crate::project_acl::AclState::Invalid => {
+            return Err(IndexError::forbidden(
+                "project ACL config is invalid; index tools fail closed",
+                json!({"acl_reason": "acl_config_invalid"}),
+            ));
+        }
+        crate::project_acl::AclState::Absent => AclCtx::default(),
+        crate::project_acl::AclState::Config(config) => AclCtx {
+            principal: principal.to_string(),
+            entry: crate::project_acl::entry_for(&config, principal).cloned(),
+        },
+    };
+    if name == "index_state" && arg_str(args, "desktop").is_none() && !acl.governed() {
         let registry = load_desktops();
         let (allowed, _default) =
             allowed_desktops(principals_json, principal, selected_desktops, &registry);
@@ -4032,14 +4123,56 @@ pub fn call(
             json!({"provider": "soil:index", "desktops": states}),
         ));
     }
+    if name == "index_state" && arg_str(args, "desktop").is_none() && acl.governed() {
+        // Governed state: only desktops with at least one grant, minimal.
+        let registry = load_desktops();
+        let entry = acl.entry.clone().unwrap_or(Value::Null);
+        let granted: Vec<String> = entry.get("grants").and_then(Value::as_array)
+            .map(|gs| gs.iter().filter_map(|g| g.get("desktop")
+                .and_then(Value::as_str).map(str::to_string)).collect())
+            .unwrap_or_default();
+        let states: Vec<Value> = registry.iter()
+            .filter(|d| granted.iter().any(|g| g == &d.id))
+            .map(|d| json!({"desktop": d.id, "ready": index_db_path(d).is_file(),
+                            "acl": "per-project"}))
+            .collect();
+        return Ok(with_mcp_content(
+            json!({"provider": "soil:index", "desktops": states})));
+    }
     let desktop = resolve_desktop(args, principal, principals_json, selected_desktops)?;
+    if acl.governed() {
+        let entry = acl.entry.clone().unwrap_or(Value::Null);
+        if crate::project_acl::decide(&entry, principal, &desktop.id, "", "read", None).1
+            == "hard-deny-desktop" {
+            crate::project_acl::audit("index", principal, &desktop.id, "", "read",
+                false, "hard-deny-desktop", json!({"tool": name}));
+            return Err(IndexError::forbidden(
+                format!("desktop {} is outside the authorized scope", desktop.id),
+                json!({"desktop": desktop.id, "acl_reason": "hard-deny-desktop"}),
+            ));
+        }
+        if name == "index_cluster" {
+            // Clusters aggregate every project (terms/paths): governed deny.
+            crate::project_acl::audit("index", principal, &desktop.id, "", "read",
+                false, "acl-cluster-governed-deny", json!({"tool": name}));
+            return Err(IndexError::forbidden(
+                "index_cluster is not available under per-project ACL",
+                json!({"desktop": desktop.id, "acl_reason": "acl-cluster-governed-deny"}),
+            ));
+        }
+    }
     // Every index result carries mcp_content (compact JSON text once);
     // see with_mcp_content. Errors keep the typed rpc_error shape.
     let result = match name {
-        "index_search" => index_search(args, &desktop),
-        "index_fetch" => index_fetch(args, &desktop),
-        "index_chain" => index_chain(args, &desktop),
-        "index_state" => Ok(state_value(&desktop)),
+        "index_search" => index_search(args, &desktop, &acl),
+        "index_fetch" => index_fetch(args, &desktop, &acl),
+        "index_chain" => index_chain(args, &desktop, &acl),
+        "index_state" => Ok(if acl.governed() {
+            json!({"desktop": desktop.id, "ready": index_db_path(&desktop).is_file(),
+                   "acl": "per-project"})
+        } else {
+            state_value(&desktop)
+        }),
         "index_cluster" => index_cluster(args, &desktop),
         other => Err(IndexError::invalid(
             format!("unknown index tool {other}"),
@@ -4303,7 +4436,7 @@ mod compact_tests {
     fn search_compact_default_and_full_legacy() {
         let (desktop, root) = test_db();
         let args = json!({"q": "James Merrill sharing boundary", "desktop": "fpl"});
-        let value = index_search(&args, &desktop).unwrap();
+        let value = index_search(&args, &desktop, &AclCtx::default()).unwrap();
         // Compact envelope, auto routed to lexical, evidence present,
         // exact-term hit first despite the robbery doc sharing two terms.
         assert_eq!(value["mode"], json!("lexical"));
@@ -4323,12 +4456,12 @@ mod compact_tests {
 
         // evidence_chars:0 disables evidence.
         let args = json!({"q": "James Merrill sharing boundary", "evidence_chars": 0});
-        let value = index_search(&args, &desktop).unwrap();
+        let value = index_search(&args, &desktop, &AclCtx::default()).unwrap();
         assert!(value["hits"][0].get("e").is_none());
 
         // Full format is the legacy shape with legacy defaults.
         let args = json!({"q": "James Merrill sharing boundary", "format": "full"});
-        let value = index_search(&args, &desktop).unwrap();
+        let value = index_search(&args, &desktop, &AclCtx::default()).unwrap();
         assert_eq!(value["provider"], json!("soil:index"));
         assert_eq!(value["mode"], json!("hybrid"));
         assert!(value["receipt"]["generation"] == json!(7));
@@ -4345,7 +4478,7 @@ mod compact_tests {
         let (desktop, root) = test_db();
         // Unique handle resolves; compact default caps at 600 chars.
         let args = json!({"ids": ["bbbb1111bbbb:0"]});
-        let value = index_fetch(&args, &desktop).unwrap();
+        let value = index_fetch(&args, &desktop, &AclCtx::default()).unwrap();
         let item = &value["items"][0];
         assert_eq!(item["p"], json!("raw/robbery.html"));
         assert_eq!(item["h"], json!("bbbb1111bbbb:0"));
@@ -4358,25 +4491,25 @@ mod compact_tests {
             "around": "never personal",
             "max_chars": 120,
         });
-        let value = index_fetch(&args, &desktop).unwrap();
+        let value = index_fetch(&args, &desktop, &AclCtx::default()).unwrap();
         let item = &value["items"][0];
         assert!(item["t"].as_str().unwrap().contains("personal"));
         assert_eq!(item["trunc"], json!(true));
 
         // Ambiguous handle is a typed error, never a guess.
         let args = json!({"ids": ["aaaa1111bbbb:0"]});
-        let error = index_fetch(&args, &desktop).unwrap_err();
+        let error = index_fetch(&args, &desktop, &AclCtx::default()).unwrap_err();
         assert_eq!(error.kind, "ambiguous_handle");
 
         // Missing handle is reported, not fatal.
         let args = json!({"ids": ["ffff0000ffff:3"]});
-        let value = index_fetch(&args, &desktop).unwrap();
+        let value = index_fetch(&args, &desktop, &AclCtx::default()).unwrap();
         assert_eq!(value["missing"], json!(["ffff0000ffff:3"]));
         assert_eq!(value["items"].as_array().unwrap().len(), 0);
 
         // Full fetch keeps the legacy shape/default budget.
         let args = json!({"ids": ["bbbb1111bbbb:0"], "format": "full"});
-        let value = index_fetch(&args, &desktop).unwrap();
+        let value = index_fetch(&args, &desktop, &AclCtx::default()).unwrap();
         assert_eq!(value["provider"], json!("soil:index"));
         assert_eq!(value["max_chars"], json!(32768));
         assert!(value["items"][0]["text"].as_str().unwrap().contains("robbery"));
@@ -4479,7 +4612,7 @@ mod compact_tests {
         let (desktop, root) = media_test_db();
         let q = "marina sunset sailboat";
         // Default: snapshot excluded on fpl, no media fields (token discipline).
-        let v = index_search(&json!({"q": q, "limit": 10}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "limit": 10}), &desktop, &AclCtx::default()).unwrap();
         let paths = search_paths(&v);
         assert!(!paths.iter().any(|p| p.contains("snapshot")), "{paths:?}");
         assert!(paths.contains(&"notes/marina.md".to_string()));
@@ -4488,68 +4621,68 @@ mod compact_tests {
                 && h.get("geo").is_none() && h.get("tg").is_none(), "{h}");
         }
         // Opt back in.
-        let v = index_search(&json!({"q": q, "limit": 10, "include_snapshots": true}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "limit": 10, "include_snapshots": true}), &desktop, &AclCtx::default()).unwrap();
         assert!(search_paths(&v).iter().any(|p| p.contains("snapshot")));
         // media_types bare prefix; mt shown, geo/tg/dt not.
-        let v = index_search(&json!({"q": q, "media_types": ["image"]}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "media_types": ["image"]}), &desktop, &AclCtx::default()).unwrap();
         assert_eq!(search_paths(&v).len(), 2);
         let h = &v["hits"][0];
         assert!(h["mt"].as_str().unwrap().starts_with("image/"));
         assert!(h.get("geo").is_none() && h.get("tg").is_none() && h.get("dt").is_none());
         // exclude_media_types + exclude_paths.
-        let v = index_search(&json!({"q": q, "limit": 10, "exclude_media_types": ["image/*", "video/*"]}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "limit": 10, "exclude_media_types": ["image/*", "video/*"]}), &desktop, &AclCtx::default()).unwrap();
         assert_eq!(search_paths(&v), vec!["notes/marina.md".to_string()]);
-        let v = index_search(&json!({"q": q, "limit": 10, "exclude_paths": ["photos/", "video/"]}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "limit": 10, "exclude_paths": ["photos/", "video/"]}), &desktop, &AclCtx::default()).unwrap();
         assert_eq!(search_paths(&v), vec!["notes/marina.md".to_string()]);
         // Geo radius around Seattle: photo + video, geo shown.
-        let v = index_search(&json!({"q": q, "geo": {"lat": 47.6062, "lon": -122.3321, "radius_km": 5}}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "geo": {"lat": 47.6062, "lon": -122.3321, "radius_km": 5}}), &desktop, &AclCtx::default()).unwrap();
         let paths = search_paths(&v);
         assert_eq!(paths.len(), 2, "{paths:?}");
         assert!(v["hits"][0]["geo"].is_array());
         // Bbox around Portland (object + array forms).
-        let v = index_search(&json!({"q": q, "bbox": {"min_lat": 45.0, "max_lat": 46.0, "min_lon": -123.0, "max_lon": -122.0}}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "bbox": {"min_lat": 45.0, "max_lat": 46.0, "min_lon": -123.0, "max_lon": -122.0}}), &desktop, &AclCtx::default()).unwrap();
         assert_eq!(search_paths(&v), vec!["photos/portland-sunset.png".to_string()]);
-        let v = index_search(&json!({"q": q, "bbox": [-123.0, 45.0, -122.0, 46.0]}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "bbox": [-123.0, 45.0, -122.0, 46.0]}), &desktop, &AclCtx::default()).unwrap();
         assert_eq!(search_paths(&v), vec!["photos/portland-sunset.png".to_string()]);
         // Date range: capture_ms wins for media (updated=1000), updated_at_ms
         // fallback for the note; Portland capture (2020) falls out.
-        let v = index_search(&json!({"q": q, "limit": 10, "date_from_ms": 1690000000000i64, "date_to_ms": 1710000000000i64}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "limit": 10, "date_from_ms": 1690000000000i64, "date_to_ms": 1710000000000i64}), &desktop, &AclCtx::default()).unwrap();
         let paths = search_paths(&v);
         assert_eq!(paths.len(), 3, "{paths:?}");
         assert!(!paths.iter().any(|p| p.contains("portland")));
         assert!(v["hits"].as_array().unwrap().iter().all(|h| h["dt"].as_i64().unwrap() >= 1690000000000));
         // Tags all vs any (tags_json + media_tags union: video has boat+dock).
-        let v = index_search(&json!({"q": q, "tags": ["sunset", "boat"]}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "tags": ["sunset", "boat"]}), &desktop, &AclCtx::default()).unwrap();
         assert_eq!(search_paths(&v), vec!["photos/seattle-sunset.jpg".to_string()]);
         assert!(v["hits"][0]["tg"].as_array().unwrap().len() >= 2);
-        let v = index_search(&json!({"q": q, "limit": 10, "tags": ["sunset", "dock"], "tags_mode": "any"}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "limit": 10, "tags": ["sunset", "dock"], "tags_mode": "any"}), &desktop, &AclCtx::default()).unwrap();
         assert_eq!(search_paths(&v).len(), 3);
         // Facets: compact [tag,count] pairs over deduped filtered docs.
-        let v = index_search(&json!({"q": q, "limit": 10, "facets": "tags"}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "limit": 10, "facets": "tags"}), &desktop, &AclCtx::default()).unwrap();
         let facets = v["facets"]["tags"].as_array().unwrap();
         assert!(facets.contains(&json!(["sunset", 2])), "{facets:?}");
         assert!(facets.contains(&json!(["boat", 2])), "{facets:?}");
         assert!(facets.contains(&json!(["dock", 1])), "{facets:?}");
         // Coarse category + MIME subtype matching.
-        let v = index_search(&json!({"q": q, "limit": 10, "media_types": ["text"]}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "limit": 10, "media_types": ["text"]}), &desktop, &AclCtx::default()).unwrap();
         assert!(search_paths(&v).contains(&"notes/marina.md".to_string()), "{:?}", search_paths(&v));
-        let v = index_search(&json!({"q": q, "limit": 10, "media_types": ["json"], "include_snapshots": true}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "limit": 10, "media_types": ["json"], "include_snapshots": true}), &desktop, &AclCtx::default()).unwrap();
         assert_eq!(search_paths(&v), vec!["marbles-fpl-snapshot.json".to_string()]);
-        let v = index_search(&json!({"q": q, "limit": 10, "exclude_media_types": ["json"]}), &desktop).unwrap();
+        let v = index_search(&json!({"q": q, "limit": 10, "exclude_media_types": ["json"]}), &desktop, &AclCtx::default()).unwrap();
         assert!(!search_paths(&v).iter().any(|p| p.ends_with(".json")));
         // Caption-only media is searchable and fetchable by handle.
-        let v = index_search(&json!({"q": "swallowtail butterfly wings", "media_types": ["image"]}), &desktop).unwrap();
+        let v = index_search(&json!({"q": "swallowtail butterfly wings", "media_types": ["image"]}), &desktop, &AclCtx::default()).unwrap();
         assert_eq!(search_paths(&v), vec!["photos/butterfly.jpg".to_string()]);
         assert!(v["hits"][0]["e"].as_str().unwrap().contains("butterfly"));
         let handle = v["hits"][0]["h"].as_str().unwrap().to_string();
-        let f = index_fetch(&json!({"ids": [handle]}), &desktop).unwrap();
+        let f = index_fetch(&json!({"ids": [handle]}), &desktop, &AclCtx::default()).unwrap();
         assert_eq!(f["items"][0]["p"], json!("photos/butterfly.jpg"));
         assert!(f["items"][0]["t"].as_str().unwrap().contains("swallowtail"));
         // Invalid filters are typed errors, never silent ignores.
-        assert!(index_search(&json!({"q": q, "geo": {"lat": 999, "lon": 0, "radius_km": 5}}), &desktop).is_err());
-        assert!(index_search(&json!({"q": q, "date_from_ms": 10, "date_to_ms": 5}), &desktop).is_err());
-        assert!(index_search(&json!({"q": q, "tags_mode": "some"}), &desktop).is_err());
-        assert!(index_search(&json!({"q": q, "facets": "camera"}), &desktop).is_err());
+        assert!(index_search(&json!({"q": q, "geo": {"lat": 999, "lon": 0, "radius_km": 5}}), &desktop, &AclCtx::default()).is_err());
+        assert!(index_search(&json!({"q": q, "date_from_ms": 10, "date_to_ms": 5}), &desktop, &AclCtx::default()).is_err());
+        assert!(index_search(&json!({"q": q, "tags_mode": "some"}), &desktop, &AclCtx::default()).is_err());
+        assert!(index_search(&json!({"q": q, "facets": "camera"}), &desktop, &AclCtx::default()).is_err());
         std::fs::remove_dir_all(root).ok();
     }
 
@@ -4560,13 +4693,13 @@ mod compact_tests {
         let (desktop, root) = test_db();
         let v = index_search(
             &json!({"q": "James Merrill sharing", "media_types": ["text/markdown"]}),
-            &desktop,
+            &desktop, &AclCtx::default(),
         ).unwrap();
         assert!(!v["hits"].as_array().unwrap().is_empty());
         assert_eq!(v["hits"][0]["mt"], json!("text/markdown"));
         let v = index_search(
             &json!({"q": "James Merrill sharing", "geo": {"lat": 47.6, "lon": -122.3, "radius_km": 10}}),
-            &desktop,
+            &desktop, &AclCtx::default(),
         ).unwrap();
         assert_eq!(v["hits"].as_array().unwrap().len(), 0);
         std::fs::remove_dir_all(root).ok();
@@ -4627,7 +4760,7 @@ mod compact_tests {
         let v = index_search(
             &json!({"q": "sailboat sunset", "mode": "knn", "media": true,
                     "query_vector": [1.0, 0.0, 0.0, 0.0], "limit": 5}),
-            &desktop,
+            &desktop, &AclCtx::default(),
         )
         .unwrap();
         assert_eq!(v["mode"], json!("knn"));
@@ -4651,7 +4784,7 @@ mod compact_tests {
         let v = index_search(
             &json!({"q": "sailboat", "media_types": ["image/png"],
                     "query_vector": [1.0, 0.0, 0.0, 0.0]}),
-            &desktop,
+            &desktop, &AclCtx::default(),
         )
         .unwrap();
         assert_eq!(search_paths(&v), vec!["photos/portland-sunset.png".to_string()]);
@@ -4661,7 +4794,7 @@ mod compact_tests {
                     "query_vector": [1.0, 0.0, 0.0, 0.0],
                     "geo": {"lat": 47.6062, "lon": -122.3321, "radius_km": 5},
                     "tags": ["sunset"], "facets": "tags"}),
-            &desktop,
+            &desktop, &AclCtx::default(),
         )
         .unwrap();
         assert_eq!(search_paths(&v), vec!["photos/seattle-sunset.jpg".to_string()]);
@@ -4673,7 +4806,7 @@ mod compact_tests {
             &json!({"q": "sailboat", "mode": "knn", "media": true,
                     "query_vector": [1.0, 0.0, 0.0, 0.0],
                     "date_from_ms": 1690000000000i64}),
-            &desktop,
+            &desktop, &AclCtx::default(),
         )
         .unwrap();
         assert!(!search_paths(&v).iter().any(|p| p.contains("portland")));
@@ -4682,7 +4815,7 @@ mod compact_tests {
         let err = index_search(
             &json!({"q": "sailboat", "mode": "knn", "media": true,
                     "query_vector": [1.0, 0.0]}),
-            &desktop,
+            &desktop, &AclCtx::default(),
         )
         .unwrap_err();
         assert_eq!(err.kind, "unsupported");
@@ -4691,14 +4824,14 @@ mod compact_tests {
         let err = index_search(
             &json!({"q": "sailboat", "mode": "knn", "media": true,
                     "model": "other/model", "query_vector": [1.0, 0.0, 0.0, 0.0]}),
-            &desktop,
+            &desktop, &AclCtx::default(),
         )
         .unwrap_err();
         assert_eq!(err.data["reason"], json!("media_vectors_not_populated"));
         // Bare `image` stays caption lexical (Lane-B contract).
         let v = index_search(
             &json!({"q": "swallowtail butterfly wings", "media_types": ["image"]}),
-            &desktop,
+            &desktop, &AclCtx::default(),
         )
         .unwrap();
         assert_eq!(search_paths(&v), vec!["photos/butterfly.jpg".to_string()]);
@@ -4710,7 +4843,7 @@ mod compact_tests {
         let err = index_search(
             &json!({"q": "boat", "mode": "knn", "media": true,
                     "query_vector": [1.0, 0.0, 0.0, 0.0]}),
-            &desktop,
+            &desktop, &AclCtx::default(),
         )
         .unwrap_err();
         assert_eq!(err.kind, "unsupported");
@@ -4724,5 +4857,76 @@ mod compact_tests {
         let text = value["mcp_content"][0]["text"].as_str().unwrap();
         assert_eq!(text, "{\"desktop\":\"fpl\",\"hits\":[]}");
         assert!(!text.contains('\n'));
+    }
+
+    #[test]
+    fn governed_index_search_fetch_filter() {
+        // Fixture: kurts project file, mycelium-program file, board posts
+        // (kurts-law, principal-inbox own/other, mycelium-program).
+        let (desktop, root) = test_db();
+        let conn = Connection::open(root.join(".fungos").join("soil-index.sqlite3")).unwrap();
+        let post = |project: &str, title: &str| json!({
+            "kind": "board.post", "project": project, "author": "avery@fpl.dev",
+            "title": title, "body": "zebraunicorn shared token body",
+            "desktop": "fpl"}).to_string();
+        let docs: Vec<(String, String, String)> = vec![
+            ("projects/kurts-law/secret.md".into(), "1111".into(),
+             "zebraunicorn kurts file body".into()),
+            ("projects/mycelium-program/plan.md".into(), "2222".into(),
+             "zebraunicorn program plan body".into()),
+            ("marbles-board/posts/aaaa.json".into(), "3333".into(),
+             post("kurts-law", "zebraunicorn kurts post")),
+            ("marbles-board/posts/bbbb.json".into(), "4444".into(),
+             post("principal-inbox", "[inbox:daniel] zebraunicorn hello")),
+            ("marbles-board/posts/cccc.json".into(), "5555".into(),
+             post("principal-inbox", "[inbox:jm] zebraunicorn hello")),
+            ("marbles-board/index.json".into(), "6666".into(),
+             "zebraunicorn aggregate index".into()),
+        ];
+        for (path, prefix, text) in &docs {
+            let cid = format!("blake3:{prefix}1111bbbb2222cccc3333dddd4444eeee5555ffff6666000011112222");
+            let chunk = format!("{cid}:0:0123456789abcdef");
+            conn.execute("INSERT INTO entries VALUES (?1,?2,'file','text/markdown',0,1,?3)",
+                rusqlite::params![path, cid, text.len() as i64]).unwrap();
+            conn.execute("INSERT INTO chunks VALUES (?1,?2,?3,0,0,?4,?5)",
+                rusqlite::params![chunk, path, cid, text.len() as i64, text]).unwrap();
+            conn.execute("INSERT INTO chunks_fts VALUES (?1,?2,?3)",
+                rusqlite::params![chunk, path, text]).unwrap();
+        }
+        drop(conn);
+        let entry: Value = serde_json::from_str(r#"{
+            "inbox_nick": "daniel", "expires": "2027-01-26",
+            "grants": [
+              {"desktop": "fpl", "project": "principal-inbox", "level": "write"},
+              {"desktop": "fpl", "project": "marbles-board", "level": "read"},
+              {"desktop": "fpl", "project": "mycelium-program", "level": "read"},
+              {"desktop": "personal-daniel", "project": "*", "level": "write"}],
+            "hard_deny_projects": ["kurts-leads", "kurts-law"],
+            "hard_deny_desktops": ["personal"]}"#).unwrap();
+        let daniel = AclCtx { principal: "daniel@meilech.bio".into(), entry: Some(entry) };
+        let args = json!({"q": "zebraunicorn", "desktop": "fpl", "limit": 20});
+        // Ungoverned (Avery) sees everything, unchanged.
+        let all = index_search(&args, &desktop, &AclCtx::default()).unwrap();
+        assert!(all["total"].as_u64().unwrap() >= 6, "avery total {}", all["total"]);
+        // Daniel: only mycelium-program file + own inbox post.
+        let v = index_search(&args, &desktop, &daniel).unwrap();
+        let paths: Vec<String> = v["hits"].as_array().unwrap().iter()
+            .map(|h| h["p"].as_str().unwrap().to_string()).collect();
+        assert_eq!(v["total"], json!(2), "daniel paths {paths:?}");
+        assert!(paths.iter().any(|p| p == "projects/mycelium-program/plan.md"));
+        assert!(paths.iter().any(|p| p == "marbles-board/posts/bbbb.json"));
+        assert!(!paths.iter().any(|p| p.contains("kurts")));
+        // Fetch denied span/id reads as missing; allowed span works.
+        let f = index_fetch(&json!({"spans": [
+            {"path": "projects/kurts-law/secret.md", "start": 0, "end": 10},
+            {"path": "projects/mycelium-program/plan.md", "start": 0, "end": 10}]}),
+            &desktop, &daniel).unwrap();
+        assert_eq!(f["items"].as_array().unwrap().len(), 1);
+        assert_eq!(f["missing"].as_array().unwrap().len(), 1);
+        // Chain on denied path is not_found (no oracle).
+        let err = index_chain(&json!({"id": "projects/kurts-law/secret.md"}),
+            &desktop, &daniel).unwrap_err();
+        assert_eq!(err.kind, "not_found");
+        std::fs::remove_dir_all(root).ok();
     }
 }
