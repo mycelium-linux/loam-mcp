@@ -271,9 +271,9 @@ async fn shutdown_signal() {
     }
 }
 
-async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+async fn mcp(State(app): State<Shared>, headers: HeaderMap, mut body: Bytes) -> Response {
     app.metrics.requests.fetch_add(1, Ordering::Relaxed);
-    let request: Value = match serde_json::from_slice(&body) {
+    let mut request: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(_) => {
             return json_response(
@@ -283,11 +283,20 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
         }
     };
     let request_id = request.get("id").cloned().unwrap_or(Value::Null);
-    let method = request.get("method").and_then(Value::as_str).unwrap_or("");
-    let tool = request
+    // Owned so the projects_* pre-check can sanitize arguments in
+    // place (and rebuild the forwarded body) below.
+    let method_owned = request
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let method = method_owned.as_str();
+    let tool_owned = request
         .get("params")
         .and_then(|params| params.get("name"))
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let tool = tool_owned.as_deref();
     let required_scope = if method == "tools/call" {
         tool.map(required_scope_for_tool).unwrap_or("mcp:read")
     } else {
@@ -348,6 +357,47 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
     };
     if let Some(deny) = vfs_acl_deny {
         return enrich_error_response(deny, &headers, method, tool, &request_id).await;
+    }
+    // Per-project ACL pre-check for projects_* spore tools: desktop
+    // authorization, role decide, override stripping, agent binding.
+    // Runs before every dispatch route (dynamic/peer/external), and
+    // the forwarded body is rebuilt from the sanitized request so a
+    // peer gateway re-authorizes exactly what will execute.
+    let (projects_acl_ctx, projects_acl_deny) = match (method, tool) {
+        ("tools/call", Some(name))
+            if project_acl::projects_tool_level(name).is_some() =>
+        {
+            match request
+                .get_mut("params")
+                .and_then(|params| params.get_mut("arguments"))
+            {
+                Some(args @ Value::Object(_)) => {
+                    projects_acl_precheck(&app, &headers, &request_id, name, args)
+                }
+                _ => (
+                    None,
+                    Some(acl_deny_response(
+                        &request_id,
+                        name,
+                        "acl-args-required",
+                        "",
+                    )),
+                ),
+            }
+        }
+        _ => (None, None),
+    };
+    if let Some(deny) = projects_acl_deny {
+        return enrich_error_response(deny, &headers, method, tool, &request_id).await;
+    }
+    if method == "tools/call"
+        && tool
+            .map(|name| project_acl::projects_tool_level(name).is_some())
+            .unwrap_or(false)
+    {
+        if let Ok(bytes) = serde_json::to_vec(&request) {
+            body = Bytes::from(bytes);
+        }
     }
     let response = match method {
         "initialize" => local_initialize(&request_id),
@@ -433,6 +483,15 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
     let response = match (&vfs_acl_ctx, tool) {
         (Some(ctx), Some(name)) if method == "tools/call" => {
             vfs_acl_postfilter(ctx, &request_id, name, response).await
+        }
+        _ => response,
+    };
+    let response = match (&projects_acl_ctx, tool) {
+        (Some(ctx), Some(name))
+            if method == "tools/call"
+                && matches!(name, "projects_list_projects" | "projects_preview") =>
+        {
+            projects_acl_postfilter(ctx, &request_id, name, response).await
         }
         _ => response,
     };
@@ -2366,6 +2425,321 @@ async fn vfs_acl_postfilter(
     let text = serde_json::to_string_pretty(
         &envelope["result"]["structuredContent"]).unwrap_or_default();
     if let Some(content) = envelope.get_mut("result")
+        .and_then(|r| r.get_mut("content"))
+        .and_then(Value::as_array_mut)
+    {
+        for item in content.iter_mut() {
+            if item.get("type").and_then(Value::as_str) == Some("text") {
+                item["text"] = json!(text);
+            }
+        }
+    }
+    json_response(StatusCode::OK, envelope)
+}
+
+// ---------------------------------------------------------------------------
+// Per-project ACL for projects_* spore tools (2026-12-28, Avery
+// per-project/directors ACL; explicit pick 16:06 PT: JW direct on
+// kurts-law only). The spore (dev.mycelium.projects, host.soil)
+// receives only caller arguments — no principal/desktops — and
+// trusted desktop/root/base/mount overrides, so the gateway is the
+// enforcement point: desktop authorization vs principal policy
+// desktops (intersected with token-selected desktops, index
+// semantics), role decide (read/propose/direct/admin), override
+// stripping, agent binding to the principal's nick. Governed
+// entries come from MYCELIUM_MCP_PROJECT_ACL (Daniel/JM/daniel-cos,
+// hard-deny kurts-*); Avery/JW entries from
+// MYCELIUM_MCP_PROJECTS_ROLES so their board/index/VFS access is
+// not narrowed. No entry in either config = default deny. Both
+// configs absent = legacy role behaviour (desktop authorization
+// and sanitization still apply); either invalid = deny all.
+
+struct ProjectsAclCtx {
+    principal: String,
+    entry: Value,
+    desktop: String,
+}
+
+/// (allowed desktops, default desktop) for a principal, or None
+/// when the principal has no policy entry. "*" = any desktop.
+fn principal_desktops(
+    app: &App,
+    principal: &str,
+    selected: &[String],
+) -> Option<(Vec<String>, Option<String>)> {
+    let policy = serde_json::from_str::<Value>(&app.cfg.principals_json).ok()?;
+    let entry = policy.get(principal)?;
+    let default = entry
+        .get("default_desktop")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let allowed: Vec<String> = match entry.get("desktops") {
+        Some(Value::String(value)) if value == "*" => {
+            if selected.is_empty() {
+                vec!["*".to_string()]
+            } else {
+                selected.to_vec()
+            }
+        }
+        Some(Value::Array(items)) => {
+            let mut list: Vec<String> = items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            if !selected.is_empty() {
+                list.retain(|d| selected.iter().any(|s| s == d));
+            }
+            list
+        }
+        _ => Vec::new(),
+    };
+    Some((allowed, default))
+}
+
+fn projects_acl_precheck(
+    app: &App,
+    headers: &HeaderMap,
+    request_id: &Value,
+    name: &str,
+    args: &mut Value,
+) -> (Option<ProjectsAclCtx>, Option<Response>) {
+    let Some(level) = project_acl::projects_tool_level(name) else {
+        return (None, None);
+    };
+    let principal = header_str(headers, "x-mycelium-principal")
+        .trim()
+        .to_string();
+    let audit_deny = |desktop: &str, project: &str, reason: &'static str| {
+        project_acl::audit(
+            "projects",
+            &principal,
+            desktop,
+            project,
+            level,
+            false,
+            reason,
+            json!({"tool": name}),
+        );
+        (
+            None,
+            Some(acl_deny_response(request_id, name, reason, desktop)),
+        )
+    };
+    if principal.is_empty() {
+        return audit_deny("", "", "acl-principal-required");
+    }
+    let governed = project_acl::load();
+    let roles = project_acl::load_roles();
+    if matches!(governed, project_acl::AclState::Invalid)
+        || matches!(roles, project_acl::AclState::Invalid)
+    {
+        return audit_deny("", "", "acl_config_invalid");
+    }
+    let legacy = matches!(governed, project_acl::AclState::Absent)
+        && matches!(roles, project_acl::AclState::Absent);
+    let entry = match (&governed, &roles) {
+        (project_acl::AclState::Config(config), _)
+            if project_acl::entry_for(config, &principal).is_some() =>
+        {
+            project_acl::entry_for(config, &principal).cloned()
+        }
+        (_, project_acl::AclState::Config(config)) => {
+            project_acl::entry_for(config, &principal).cloned()
+        }
+        _ => None,
+    };
+    if entry.is_none() && !legacy {
+        return audit_deny("", "", "acl-no-project-role");
+    }
+    // Desktop authorization: explicit arg, else principal default,
+    // else a single allowed desktop. The arg is never trusted
+    // beyond membership in the principal's authorized desktops.
+    let selected: Vec<String> = header_str(headers, "x-mycelium-desktops")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let Some((allowed, default_desktop)) = principal_desktops(app, &principal, &selected) else {
+        return audit_deny("", "", "acl-no-principal-desktops");
+    };
+    let requested = args
+        .get("desktop")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_string);
+    let desktop = match requested {
+        Some(desktop) => desktop,
+        None => match default_desktop.filter(|d| allowed.iter().any(|a| a == d)) {
+            Some(desktop) => desktop,
+            None if allowed.len() == 1 && allowed[0] != "*" => allowed[0].clone(),
+            None => return audit_deny("", "", "acl-desktop-required"),
+        },
+    };
+    if !project_acl::ident_ok(&desktop) || !(allowed.iter().any(|a| a == &desktop || a == "*")) {
+        return audit_deny(&desktop, "", "acl-desktop-not-authorized");
+    }
+    // Sanitize: host-path overrides never reach the spore, and
+    // worktree branch/path are canonical (agent/<agent>/<project>,
+    // worktrees/<project>-<agent>), never caller-chosen.
+    if let Some(object) = args.as_object_mut() {
+        for key in ["root", "base", "mount", "vfs_root"] {
+            object.remove(key);
+        }
+        if name == "projects_worktree_open" {
+            object.remove("branch");
+            object.remove("path");
+        }
+        object.insert("desktop".into(), json!(desktop));
+    }
+    let Some(entry) = entry else {
+        // Legacy rollback (both configs absent): desktop
+        // authorization + sanitization above still applied.
+        project_acl::audit(
+            "projects",
+            &principal,
+            &desktop,
+            "",
+            level,
+            true,
+            "legacy-no-acl-config",
+            json!({"tool": name}),
+        );
+        return (None, None);
+    };
+    // Bind the worktree agent to the principal's nick (JW's marker
+    // entry is agent "jw"); an admin entry may opt out with
+    // bind_agent:false so Avery-seat director worktrees keep their
+    // named agent.
+    let bind_agent = entry
+        .get("bind_agent")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let nick = project_acl::inbox_nick(&entry).to_string();
+    if bind_agent
+        && !nick.is_empty()
+        && !matches!(name, "projects_list_projects" | "projects_preview")
+    {
+        if let Some(object) = args.as_object_mut() {
+            object.insert("agent".into(), json!(nick));
+        }
+    }
+    let ctx = ProjectsAclCtx {
+        principal: principal.clone(),
+        entry,
+        desktop: desktop.clone(),
+    };
+    if matches!(name, "projects_list_projects" | "projects_preview") {
+        // List is filtered per project in the post-filter; the
+        // pre-check only stops hard-denied/expired desktops.
+        let (allow, reason) = project_acl::projects_decide(&ctx.entry, &desktop, "", "admin");
+        if !allow && matches!(reason, "hard-deny-desktop" | "grant-expired") {
+            return audit_deny(&desktop, "", reason);
+        }
+        return (Some(ctx), None);
+    }
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    let Some(project) = project else {
+        return audit_deny(&desktop, "", "acl-project-required");
+    };
+    if !project_acl::ident_ok(&project) {
+        return audit_deny(&desktop, "", "acl-project-invalid");
+    }
+    let (allow, reason) = project_acl::projects_decide(&ctx.entry, &desktop, &project, level);
+    project_acl::audit(
+        "projects",
+        &principal,
+        &desktop,
+        &project,
+        level,
+        allow,
+        reason,
+        json!({"tool": name}),
+    );
+    if allow {
+        (Some(ctx), None)
+    } else {
+        (
+            None,
+            Some(acl_deny_response(request_id, name, reason, &desktop)),
+        )
+    }
+}
+
+/// Post-filter list/preview: only projects the principal may read
+/// survive; count is recomputed, never the unfiltered total.
+async fn projects_acl_postfilter(
+    ctx: &ProjectsAclCtx,
+    request_id: &Value,
+    name: &str,
+    response: Response,
+) -> Response {
+    let (parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => return acl_deny_response(request_id, name, "acl-postfilter", &ctx.desktop),
+    };
+    let Ok(mut envelope) = serde_json::from_slice::<Value>(&bytes) else {
+        return acl_deny_response(request_id, name, "acl-postfilter", &ctx.desktop);
+    };
+    if envelope.get("error").is_some() {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+    let Some(structured) = envelope
+        .get_mut("result")
+        .and_then(|r| r.get_mut("structuredContent"))
+    else {
+        return acl_deny_response(request_id, name, "acl-postfilter", &ctx.desktop);
+    };
+    // The spore echoes the desktop it served; a mismatch means the
+    // response is not for the authorized desktop — fail closed.
+    if structured.get("desktop").and_then(Value::as_str) != Some(ctx.desktop.as_str()) {
+        return acl_deny_response(request_id, name, "acl-postfilter", &ctx.desktop);
+    }
+    let (mut allowed, mut denied) = (0usize, 0usize);
+    if let Some(items) = structured.get_mut("projects").and_then(Value::as_array_mut) {
+        items.retain(|item| {
+            let ok = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|project| {
+                    project_acl::ident_ok(project)
+                        && project_acl::projects_decide(&ctx.entry, &ctx.desktop, project, "read").0
+                })
+                .unwrap_or(false);
+            if ok {
+                allowed += 1;
+            } else {
+                denied += 1;
+            }
+            ok
+        });
+    }
+    if let Some(object) = structured.as_object_mut() {
+        object.insert("count".into(), json!(allowed));
+        object.insert("acl_filtered".into(), json!(denied));
+        // Host marker path is not the caller's business.
+        object.remove("base");
+    }
+    project_acl::audit(
+        "projects",
+        &ctx.principal,
+        &ctx.desktop,
+        "",
+        "read",
+        denied == 0,
+        if denied == 0 { "grant" } else { "filtered" },
+        json!({"tool": name, "allowed": allowed, "denied": denied}),
+    );
+    let text =
+        serde_json::to_string_pretty(&envelope["result"]["structuredContent"]).unwrap_or_default();
+    if let Some(content) = envelope
+        .get_mut("result")
         .and_then(|r| r.get_mut("content"))
         .and_then(Value::as_array_mut)
     {

@@ -26,6 +26,22 @@
 //! - Every governed decide is audited JSONL (best-effort; audit
 //!   failure never widens access). Audit rows carry project slug +
 //!   verdict only, never paths or content.
+//!
+//! projects_* spore tools (2026-12-28, Avery per-project/directors
+//! ACL + "JW can direct kurts-law"): the spore receives only the
+//! caller's arguments JSON — no principal, no desktops — so the
+//! gateway is the enforcement point. Roles are
+//! none < read < propose < direct (= write) < share < admin.
+//! Governed principals reuse MYCELIUM_MCP_PROJECT_ACL entries;
+//! principals who are ungoverned on board/index/VFS but scoped on
+//! the projects surface (Avery admin, JW direct-on-kurts-law-only)
+//! live in MYCELIUM_MCP_PROJECTS_ROLES, same entry shape, so adding
+//! them never narrows their board/index/VFS access. A principal
+//! with no entry in either config is default-denied on projects_*.
+//! Either env absent = that config contributes no entries (legacy
+//! rollback); either present-but-invalid = projects_* deny for
+//! everyone. Desktop authorization (principal policy desktops
+//! intersected with token-selected desktops) applies regardless.
 
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,9 +51,15 @@ use serde_json::{json, Value};
 fn rank(level: &str) -> u8 {
     match level {
         "read" => 1,
-        "write" => 2,
-        "share" => 3,
-        "admin" => 4,
+        // propose: read + a workspace/proposal that does not take
+        // effect alone (projects worktree-open). direct: set
+        // direction of record (file-edit, commit-push); "write" is
+        // the pre-existing grant spelling of the same rank, so board
+        // /index/VFS decide() outcomes are unchanged.
+        "propose" => 2,
+        "direct" | "write" => 3,
+        "share" => 4,
+        "admin" => 5,
         _ => 0,
     }
 }
@@ -69,14 +91,93 @@ pub enum AclState {
     Config(Value),
 }
 
-pub fn load() -> AclState {
-    match std::env::var("MYCELIUM_MCP_PROJECT_ACL") {
+fn load_env(name: &str) -> AclState {
+    match std::env::var(name) {
         Err(_) => AclState::Absent,
         Ok(raw) if raw.trim().is_empty() => AclState::Absent,
         Ok(raw) => match serde_json::from_str::<Value>(&raw) {
             Ok(Value::Object(map)) if !map.is_empty() => AclState::Config(Value::Object(map)),
             _ => AclState::Invalid,
         },
+    }
+}
+
+pub fn load() -> AclState {
+    load_env("MYCELIUM_MCP_PROJECT_ACL")
+}
+
+/// projects_*-only role entries (Avery/JW), same shape as the
+/// governed config. Kept separate so scoping a principal on the
+/// projects surface never governs their board/index/VFS access.
+pub fn load_roles() -> AclState {
+    load_env("MYCELIUM_MCP_PROJECTS_ROLES")
+}
+
+/// Required role level for a projects_* tool; None = not a
+/// projects-spore tool. command-exec is arbitrary host command
+/// execution in the worktree, beyond direct: admin only.
+pub fn projects_tool_level(name: &str) -> Option<&'static str> {
+    match name {
+        "projects_list_projects" | "projects_preview" | "projects_file_read" => Some("read"),
+        "projects_worktree_open" => Some("propose"),
+        "projects_file_edit" | "projects_commit_push" => Some("direct"),
+        "projects_command_exec" => Some("admin"),
+        _ => None,
+    }
+}
+
+/// Simple identifier (desktop/project/agent slug): the spore builds
+/// host paths from these, so anything else is traversal, not a name.
+pub fn ident_ok(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 80
+        && text != "."
+        && text != ".."
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Decide for the projects surface. Like `decide`, except a grant
+/// project "*" matches any project on the grant's desktop (JW
+/// propose on fpl, own-personal direct) and a grant desktop "*"
+/// matches any authorized desktop (Avery admin). Desktop
+/// authorization itself is checked by the caller before this.
+pub fn projects_decide(
+    entry: &Value,
+    desktop: &str,
+    project: &str,
+    action: &str,
+) -> (bool, &'static str) {
+    if str_list(entry, "hard_deny_desktops").contains(&desktop) {
+        return (false, "hard-deny-desktop");
+    }
+    if str_list(entry, "hard_deny_projects").contains(&project) {
+        return (false, "hard-deny-project");
+    }
+    if let Some(expires) = entry.get("expires").and_then(Value::as_str) {
+        if today_utc().as_str() > expires {
+            return (false, "grant-expired");
+        }
+    }
+    let granted = entry
+        .get("grants")
+        .and_then(Value::as_array)
+        .map(|grants| {
+            grants.iter().any(|g| {
+                matches!(g.get("desktop").and_then(Value::as_str),
+                         Some(d) if d == desktop || d == "*")
+                    && matches!(g.get("project").and_then(Value::as_str),
+                                Some(p) if p == project || p == "*")
+                    && rank(action) > 0
+                    && rank(g.get("level").and_then(Value::as_str).unwrap_or("")) >= rank(action)
+            })
+        })
+        .unwrap_or(false);
+    if granted {
+        (true, "grant")
+    } else {
+        (false, "default-deny-no-grant")
     }
 }
 
@@ -425,6 +526,80 @@ mod tests {
         assert!(!decide_path(jm, "jm@fpl.dev", "fpl", "projects/kurts-leads/x.md", "read").0);
         // stable_id lookup (chief:daniel-cos style keys).
         assert!(entry_for(&cfg, "principal:daniel").is_some());
+    }
+
+    #[test]
+    fn projects_roles_jw_direct_kurts_only() {
+        // Avery Dec 28 16:06 PT: JW direct on kurts-law only.
+        let roles: Value = serde_json::from_str(
+            r#"{
+            "avery@fpl.dev": {"inbox_nick": "avery", "expires": null,
+              "grants": [{"desktop": "*", "project": "*", "level": "admin"}],
+              "hard_deny_desktops": [], "hard_deny_projects": []},
+            "jw@fpl.dev": {"inbox_nick": "jw", "expires": null,
+              "grants": [
+                {"desktop": "fpl", "project": "kurts-law", "level": "direct"},
+                {"desktop": "fpl", "project": "*", "level": "propose"},
+                {"desktop": "personal-jw", "project": "*", "level": "direct"}
+              ],
+              "hard_deny_desktops": ["personal", "puget-audio", "ohm",
+                                     "personal-daniel", "personal-jm", "personal-nick"],
+              "hard_deny_projects": ["kurts-leads", "closing-the-books", "job-hunt"]}
+          }"#,
+        )
+        .unwrap();
+        let jw = entry_for(&roles, "jw@fpl.dev").unwrap();
+        // Direct kurts-law: read/propose/direct, not admin (exec).
+        for level in ["read", "propose", "direct"] {
+            assert!(projects_decide(jw, "fpl", "kurts-law", level).0, "{level}");
+        }
+        assert!(!projects_decide(jw, "fpl", "kurts-law", "admin").0);
+        // Other FPL projects: propose (read+worktree) kept, direct denied.
+        assert!(projects_decide(jw, "fpl", "transmog", "propose").0);
+        assert!(!projects_decide(jw, "fpl", "transmog", "direct").0);
+        // Sensitive set + non-own desktops hard-denied.
+        assert_eq!(
+            projects_decide(jw, "fpl", "kurts-leads", "read").1,
+            "hard-deny-project"
+        );
+        assert_eq!(
+            projects_decide(jw, "personal", "kurts-law", "read").1,
+            "hard-deny-desktop"
+        );
+        assert!(!projects_decide(jw, "puget-audio", "x", "read").0);
+        assert!(!projects_decide(jw, "ohm", "x", "read").0);
+        // Own personal desktop direct.
+        assert!(projects_decide(jw, "personal-jw", "anything", "direct").0);
+        // Avery admin everywhere (desktop auth still applies upstream).
+        let avery = entry_for(&roles, "avery@fpl.dev").unwrap();
+        assert!(projects_decide(avery, "fpl", "kurts-law", "admin").0);
+        assert!(projects_decide(avery, "personal", "x", "direct").0);
+        // Governed entries reuse: Daniel/JM kurts hard-deny, read
+        // grant does not reach propose (worktree-open).
+        let cfg = config();
+        let daniel = entry_for(&cfg, "daniel@meilech.bio").unwrap();
+        assert_eq!(
+            projects_decide(daniel, "fpl", "kurts-law", "read").1,
+            "hard-deny-project"
+        );
+        assert!(projects_decide(daniel, "mycelium", "mycelium-program", "read").0);
+        assert!(!projects_decide(daniel, "mycelium", "mycelium-program", "propose").0);
+        assert!(projects_decide(daniel, "personal-daniel", "x", "direct").0);
+        let jm = entry_for(&cfg, "jm@fpl.dev").unwrap();
+        assert!(!projects_decide(jm, "fpl", "kurts-law", "read").0);
+        // Tool levels + ident validation.
+        assert_eq!(
+            projects_tool_level("projects_worktree_open"),
+            Some("propose")
+        );
+        assert_eq!(projects_tool_level("projects_file_edit"), Some("direct"));
+        assert_eq!(projects_tool_level("projects_commit_push"), Some("direct"));
+        assert_eq!(projects_tool_level("projects_command_exec"), Some("admin"));
+        assert_eq!(projects_tool_level("board_read"), None);
+        assert!(ident_ok("kurts-law"));
+        assert!(!ident_ok("../personal"));
+        assert!(!ident_ok("a/b"));
+        assert!(!ident_ok(""));
     }
 
     #[test]
